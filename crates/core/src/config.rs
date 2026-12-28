@@ -52,6 +52,14 @@ choice!(
 choice!(Glass { Live, Wallpaper, Solid });
 choice!(Theme { Dark, Light, Auto });
 choice!(
+    /// Internal render quality of an HTML wallpaper, or whatever the project uses by itself.
+    HtmlQuality { Default, Low, Medium, High }
+);
+choice!(
+    /// Frame-rate cap for an HTML wallpaper, or whatever the project uses by itself.
+    HtmlFps { Default, Fps30, Fps60, Max }
+);
+choice!(
     /// Which colours the interface is made of: the wallpaper-tinted default, or the neutral glass theme.
     Skin { Tinted, Glass }
 );
@@ -136,6 +144,7 @@ impl Island {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub wallpaper: LiveWallpaper,
     pub general: General,
     pub look: Look,
     pub bar: Bar,
@@ -146,6 +155,36 @@ pub struct Config {
     pub games: Games,
     pub feeds: Feeds,
     pub ai: Ai,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LiveWallpaper {
+    pub path: String,
+    pub monitor: String,
+    pub paused: bool,
+    pub quality: HtmlQuality,
+    pub fps: HtmlFps,
+}
+impl HtmlQuality {
+    pub fn value(self) -> Option<&'static str> {
+        match self {
+            HtmlQuality::Default => None,
+            HtmlQuality::Low => Some("low"),
+            HtmlQuality::Medium => Some("medium"),
+            HtmlQuality::High => Some("high"),
+        }
+    }
+}
+impl HtmlFps {
+    pub fn value(self) -> Option<u8> {
+        match self {
+            HtmlFps::Default => None,
+            HtmlFps::Fps30 => Some(30),
+            HtmlFps::Fps60 => Some(60),
+            HtmlFps::Max => Some(0),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -431,6 +470,7 @@ impl Config {
             toml::Value::Table(good).try_into().unwrap_or_default()
         }
         let mut c = Config {
+            wallpaper: section(&t, "wallpaper"),
             general: section(&t, "general"),
             look: section(&t, "look"),
             bar: section(&t, "bar"),
@@ -565,6 +605,14 @@ mod tests {
     fn limits_count_down_unless_told_otherwise() {
         let ai = |s: &str| Config::parse(s).ai;
         assert_eq!((ai("").shown(0.25), ai("[ai]\ncount = \"used\"\n").shown(0.25)), (0.75, 0.25));
+    }
+    #[test]
+    fn html_wallpaper_performance_survives_save() {
+        let c = Config::parse("[wallpaper]\nquality = \"high\"\nfps = \"fps30\"\n");
+        assert_eq!((c.wallpaper.quality, c.wallpaper.fps), (HtmlQuality::High, HtmlFps::Fps30));
+        assert_eq!(Config::parse(&toml::to_string_pretty(&c).unwrap()), c);
+        assert_eq!((HtmlQuality::High.value(), HtmlFps::Fps30.value(), HtmlFps::Max.value()), (Some("high"), Some(30), Some(0)));
+        assert_eq!((HtmlQuality::Default.value(), HtmlFps::Default.value()), (None, None));
     }
     #[test]
     fn a_broken_file_is_kept() {

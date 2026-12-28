@@ -12,9 +12,10 @@ use smooth_core::stash::{Sort, Stash};
 use smooth_core::store::{OwnEvent, ScreenTime, Todo};
 use smooth_core::tasks::Task;
 use smooth_core::usage::Plan;
+use smooth_core::Rect;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -217,6 +218,8 @@ pub enum Act {
     Plan(u128),
     Tray(usize),
     TrayMenu(usize),
+    PickLiveWallpaper,
+    StopLiveWallpaper,
     Wallpaper(String),
     ScreenDay(i64),
     Url(String),
@@ -433,6 +436,10 @@ pub struct State {
     pub switch_pos: f32,
     /// Direction of the last switcher step: -1 backwards, 1 forwards.
     pub switch_dir: f32,
+    /// The app-name pill of the window switcher, in overlay coordinates, for its glass pane.
+    pub switch_pill: Cell<Option<Rect>>,
+    /// Whether at least one screen has the live glass lens.
+    pub lens_live: Cell<bool>,
     pub monitor: isize,
     /// The main one of the screens with a bar.
     pub main: isize,
@@ -531,6 +538,8 @@ impl State {
             switch: vec![],
             switch_pos: 0.0,
             switch_dir: 0.0,
+            switch_pill: Cell::new(None),
+            lens_live: Cell::new(false),
             monitor: 0,
             main: 0,
             claude_ready: false,

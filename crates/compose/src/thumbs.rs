@@ -272,26 +272,30 @@ impl Thumbs {
         let source = HWND(src as _);
         unsafe {
             let plain = DwmRegisterThumbnail(win, source).ok()?;
-            let size = DwmQueryThumbnailSourceSize(plain).unwrap_or_default();
-            if size.cx <= 0 || size.cy <= 0 {
+            let plain_size = DwmQueryThumbnailSourceSize(plain).unwrap_or_default();
+            let mut wr = RECT::default();
+            let has_rect = GetWindowRect(source, &mut wr).is_ok() && wr.right > wr.left && wr.bottom > wr.top;
+            let full = if has_rect {
+                RECT { left: 0, top: 0, right: wr.right - wr.left, bottom: wr.bottom - wr.top }
+            } else if plain_size.cx > 0 && plain_size.cy > 0 {
+                RECT { left: 0, top: 0, right: plain_size.cx, bottom: plain_size.cy }
+            } else {
                 let _ = DwmUnregisterThumbnail(plain);
                 return None;
-            }
-            let whole = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
+            };
             // The full window rect includes invisible resize borders; aim the thumbnail
             // at the visible frame so no transparent strip shows around the picture.
-            let seen = visible_source(source).unwrap_or(whole);
-            let (sw, sh) = ((seen.right - seen.left) as f32, (seen.bottom - seen.top) as f32);
-            let (k, q, view, crop) = fit((sw, sh), at, cover);
-            let origin = (seen.left as f32, seen.top as f32);
-            let dest = RECT { left: 0, top: 0, right: seen.right - seen.left, bottom: seen.bottom - seen.top };
+            let seen = visible_source(source).unwrap_or(full);
             if rounded {
                 if let (Some(f), Some(t)) = (shared(), self.tree()) {
                     const ENABLE_3D: u32 = 0x400_0000;
+                    // Create against the full window rect, then tell DWM the visible
+                    // source and destination once it reports the source size. This
+                    // also covers minimized / DPI-virtualized windows, whose picture
+                    // size differs from the window rect.
                     let p = DWM_THUMBNAIL_PROPERTIES {
-                        dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_OPACITY | ENABLE_3D,
-                        rcDestination: dest,
-                        rcSource: seen,
+                        dwFlags: DWM_TNP_VISIBLE | DWM_TNP_RECTDESTINATION | DWM_TNP_OPACITY | ENABLE_3D,
+                        rcDestination: full,
                         opacity: 255,
                         fVisible: true.into(),
                         ..Default::default()
@@ -299,15 +303,58 @@ impl Thumbs {
                     let (mut v, mut id) = (std::ptr::null_mut(), 0isize);
                     if f(win, source, 2, &p, t.dev.as_raw(), &mut v, &mut id).is_ok() && !v.is_null() {
                         let v = IUnknown::from_raw(v);
-                        if let Ok((outer, inner, clip)) = place(t, &v, q, k, crop, radius) {
-                            let _ = DwmUnregisterThumbnail(plain);
-                            return Some(Pic { source: src, at, fills: q, src: (sw, sh), origin, k, view, crop, cover, radius, id, page: Some((outer, inner, clip)) });
+                        let live = DwmQueryThumbnailSourceSize(id).unwrap_or(plain_size);
+                        if live.cx > 0 && live.cy > 0 {
+                            let sx = live.cx as f32 / (seen.right - seen.left) as f32;
+                            let sy = live.cy as f32 / (seen.bottom - seen.top) as f32;
+                            let src_rect = RECT {
+                                left: (seen.left as f32 * sx).round() as i32,
+                                top: (seen.top as f32 * sy).round() as i32,
+                                right: (seen.right as f32 * sx).round() as i32,
+                                bottom: (seen.bottom as f32 * sy).round() as i32,
+                            };
+                            let p2 = DWM_THUMBNAIL_PROPERTIES {
+                                dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | ENABLE_3D,
+                                rcSource: src_rect,
+                                rcDestination: RECT { left: 0, top: 0, right: live.cx, bottom: live.cy },
+                                ..Default::default()
+                            };
+                            if DwmUpdateThumbnailProperties(id, &p2).is_ok() {
+                                let src_size = (live.cx as f32, live.cy as f32);
+                                let (k, q, view, crop) = fit(src_size, at, cover);
+                                if let Ok((outer, inner, clip)) = place(t, &v, q, k, crop, radius) {
+                                    let _ = DwmUnregisterThumbnail(plain);
+                                    return Some(Pic {
+                                        source: src,
+                                        at,
+                                        fills: q,
+                                        src: src_size,
+                                        origin: (src_rect.left as f32, src_rect.top as f32),
+                                        k,
+                                        view,
+                                        crop,
+                                        cover,
+                                        radius,
+                                        id,
+                                        page: Some((outer, inner, clip)),
+                                    });
+                                }
+                            }
                         }
                         let _ = DwmUnregisterThumbnail(id);
                     }
                 }
             }
-            let p = Pic { source: src, at, fills: q, src: (sw, sh), origin, k, view, crop, cover, radius, id: plain, page: None };
+            if plain_size.cx <= 0 || plain_size.cy <= 0 {
+                let _ = DwmUnregisterThumbnail(plain);
+                return None;
+            }
+            let src_size = (plain_size.cx as f32, plain_size.cy as f32);
+            let sx = src_size.0 / (seen.right - seen.left) as f32;
+            let sy = src_size.1 / (seen.bottom - seen.top) as f32;
+            let origin = (seen.left as f32 * sx, seen.top as f32 * sy);
+            let (k, q, view, crop) = fit(src_size, at, cover);
+            let p = Pic { source: src, at, fills: q, src: src_size, origin, k, view, crop, cover, radius, id: plain, page: None };
             p.put();
             Some(p)
         }

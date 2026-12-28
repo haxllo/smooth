@@ -12,7 +12,7 @@ const REACH: f32 = 2.5;
 const PAD: f32 = 12.0;
 const FILTER_H: f32 = 40.0;
 const LABEL_GAP: f32 = 12.0;
-const LABEL_H: f32 = 30.0;
+pub const LABEL_H: f32 = 30.0;
 const DOTS_H: f32 = 10.0;
 
 /// Width and height of the selected window's preview. Most normal and
@@ -99,6 +99,7 @@ fn place(center: (f32, f32), bw: f32, bh: f32, off: f32) -> Rect {
 pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let area = ui.p.area();
+    st.switch_pill.set(None);
     let filter = !st.draft(Field::Filter).is_empty();
     let mut top = PAD;
     if filter {
@@ -127,13 +128,13 @@ pub fn draw(ui: &mut Ui) {
         // it, entirely outside the picture so the thumbnail cannot cover it.
         ui.p.stroke(r.inset(-1.5, -1.5), 10.5, 1.5, c.accent.alpha(if i == st.selected { 1.0 } else { 0.40 }));
         if win.minimized {
-            // Match the dock's window previews: a minimized window has no reliable
-            // live DWM picture, so show its app icon instead of a stale / magnified one.
+            // Show the app icon on a themed glass card. DWM's last picture of a
+            // minimized window is requested too and covers this when available.
+            ui.p.fill(r, 9.0, c.solid.alpha(if c.dark { 0.62 } else { 0.78 }));
             let side = (r.h * 0.30).min(r.w * 0.30).max(24.0);
             ui.picture(&IconRef::App(id.clone()), r.center(side, side));
-        } else {
-            ui.out.thumbs.push((hwnd, r));
         }
+        ui.out.thumbs.push((hwnd, r));
         let s = ui.spot(r, &win.title, 12.0, Act::Window(hwnd));
         s.role = Role::Radio(i == st.selected);
         s.glow = None;
@@ -147,9 +148,23 @@ pub fn draw(ui: &mut Ui) {
     let icon = 16.0;
     let pw = tw + 10.0 + icon + 6.0 + 12.0;
     let pill = rect(r.cx() - pw / 2.0, r.bottom() + LABEL_GAP, pw, LABEL_H);
-    ui.p.fill(pill.inset(-2.0, -2.0), LABEL_H / 2.0 + 2.0, Color::BLACK.alpha(0.12));
-    ui.p.fill(pill, LABEL_H / 2.0, c.solid.alpha(if c.dark { 0.86 } else { 0.90 }));
-    ui.p.stroke(pill, LABEL_H / 2.0, 1.0, c.line);
+    // The live lens draws the frosted capsule under this content when it is running.
+    st.switch_pill.set(Some(pill));
+    let lens = st.lens_live.get();
+    if lens {
+        ui.p.fill(pill, LABEL_H / 2.0, c.solid.alpha(0.18));
+        ui.p.fill_gradient(
+            pill,
+            LABEL_H / 2.0,
+            &[(0.0, Color::WHITE.alpha(if c.dark { 0.18 } else { 0.36 })), (0.48, Color::WHITE.alpha(0.0)), (1.0, Color::BLACK.alpha(if c.dark { 0.10 } else { 0.04 }))],
+            false,
+        );
+        ui.p.stroke(pill, LABEL_H / 2.0, 1.0, if c.dark { Color::WHITE.alpha(0.30) } else { Color::BLACK.alpha(0.20) });
+    } else {
+        ui.p.fill(pill.inset(-2.0, -2.0), LABEL_H / 2.0 + 2.0, Color::BLACK.alpha(0.12));
+        ui.p.fill(pill, LABEL_H / 2.0, c.solid.alpha(if c.dark { 0.86 } else { 0.90 }));
+        ui.p.stroke(pill, LABEL_H / 2.0, 1.0, c.line);
+    }
     ui.picture(&IconRef::App(id), rect(pill.x + 10.0, pill.cy() - icon / 2.0, icon, icon));
     ui.text(&name, rect(pill.x + 10.0 + icon + 6.0, pill.y, pw - 10.0 - icon - 6.0 - 12.0, LABEL_H), 13.0, 600, c.text);
     let pages = n.div_ceil(VISIBLE);
@@ -192,7 +207,7 @@ mod tests {
     }
 
     #[test]
-    fn minimized_windows_use_the_dock_fallback() {
+    fn minimized_windows_have_a_picture_too() {
         use windows::Win32::System::WinRT::*;
         // The compositor wants one on its thread.
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
@@ -215,7 +230,8 @@ mod tests {
             })
         })
         .unwrap();
-        assert_eq!(shown, [1], "only the non-minimized window asks DWM for a live picture");
+        assert_eq!(shown.len(), 2, "minimized windows ask DWM for their last picture too");
+        assert!(shown.contains(&1) && shown.contains(&2));
     }
 
     #[test]

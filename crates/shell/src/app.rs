@@ -173,6 +173,7 @@ pub struct App {
     pub run: Run,
     pub link: Link,
     rx: Receiver<Msg>,
+    live: crate::live::Live,
     host: isize,
     pub to: Services,
     pub screens: Vec<Overlay>,
@@ -205,6 +206,8 @@ pub struct App {
     pub key_used: bool,
     /// The panel was opened by pointing, so it leaves with the pointer and never takes the keyboard.
     pub soft: bool,
+    /// A native file dialog is open for a setting; clicks inside it must not dismiss Settings.
+    pub choosing: bool,
     /// Whose keyboard it was before a panel took it.
     pub before: isize,
     active: bool,
@@ -302,6 +305,7 @@ impl App {
             run,
             link,
             rx,
+            live: Default::default(),
             host,
             to,
             screens: vec![],
@@ -324,6 +328,7 @@ impl App {
             focus: None,
             focus_name: String::new(),
             soft: false,
+            choosing: false,
             before: 0,
             passing: None,
             claiming: None,
@@ -385,6 +390,7 @@ impl App {
         if a.screens.iter().any(|s| s.has_lens()) {
             a.after(Tick::Glass, 8);
         }
+        a.live_wallpaper();
         Ok(a)
     }
 
@@ -650,6 +656,10 @@ impl App {
             }
             Tick::Look => {
                 self.look_around();
+                self.live.pause(self.live_paused());
+                if let Some(e) = self.live.check() {
+                    self.say(tr("Live wallpaper"), &e);
+                }
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover_again(),
@@ -817,7 +827,10 @@ impl App {
                 }
                 self.after(Tick::Display, 400);
             }
-            Ev::Display => self.after(Tick::Display, 400),
+            Ev::Display => {
+                self.live_wallpaper();
+                self.after(Tick::Display, 400);
+            }
             Ev::Resumed => {
                 self.after(Tick::Display, 800);
                 self.after(Tick::Minute, 0);
@@ -831,6 +844,7 @@ impl App {
             Ev::Visible(on) => {
                 self.screen_time();
                 self.visible = on;
+                self.live.pause(self.live_paused());
                 self.dirty |= topic::CLOCK;
             }
             Ev::Power => {
@@ -839,6 +853,7 @@ impl App {
                 }
             }
             Ev::Explorer => {
+                self.live_wallpaper();
                 // A new taskbar knows nothing about the old one, nor about our strips.
                 if !self.run.trial {
                     taskbar::cover_again();
@@ -863,7 +878,11 @@ impl App {
             Ev::Drop(h, files, text) => self.dropped(h, files, text),
             Ev::Drag(h, at) => self.dragged(h, at),
             Ev::Ask(h, n, a) => self.asked(h, n, a),
-            Ev::Outside(x, y) => self.outside(x, y),
+            Ev::Outside(x, y) => {
+                if !self.choosing {
+                    self.outside(x, y);
+                }
+            }
             e => self.input(e),
         }
     }
@@ -1342,6 +1361,32 @@ impl App {
                 st.wallpapers = v;
                 self.dirty |= topic::WALL;
             }
+            Msg::LivePicked(path, monitor) => {
+                self.choosing = false;
+                if let Some(path) = path {
+                    self.set(|c| {
+                        c.wallpaper.path = path;
+                        c.wallpaper.monitor = monitor;
+                        c.wallpaper.paused = false;
+                    });
+                }
+            }
+            Msg::LiveReady(generation, hwnd) => {
+                if let Err(e) = self.live.attach(generation, hwnd) {
+                    self.live.failed(generation, e.clone());
+                    self.say(tr("Live wallpaper"), &e);
+                }
+            }
+            Msg::LiveFailed(generation, e) => {
+                if let Some(e) = self.live.failed(generation, e) {
+                    self.say(tr("Live wallpaper"), &e);
+                }
+            }
+            Msg::LiveVideo(generation, event) => {
+                if let Some(e) = self.live.video_event(generation, event) {
+                    self.say(tr("Live wallpaper"), &e);
+                }
+            }
             Msg::ChosenIcon(id, path) => self.set(move |c| {
                 c.bar.icons.insert(id.clone(), path.clone());
             }),
@@ -1392,6 +1437,7 @@ impl App {
             let wall = self.walls.get(&s.m.id).filter(|_| use_wall);
             let _ = s.restyle(&self.st, self.motion, solid, wall);
         }
+        self.st.lens_live.set(self.screens.iter().any(|s| s.has_lens()));
         if self.screens.iter().any(|s| s.has_lens()) && !self.waiting(Tick::Glass) {
             self.after(Tick::Glass, 8);
         }
@@ -1626,6 +1672,19 @@ impl App {
     }
 
     /// Step aside on screens where something covers everything; respect the Start and switcher preferences in games.
+    pub fn live_wallpaper(&mut self) {
+        let monitors = util::monitors();
+        if let Err(e) = self.live.apply(&self.st.cfg.wallpaper, &self.link, &monitors) {
+            self.say(tr("Live wallpaper"), &e);
+        }
+        self.live.pause(self.live_paused());
+    }
+
+    fn live_paused(&self) -> bool {
+        let cfg = &self.st.cfg.wallpaper;
+        cfg.paused || !self.visible || self.screens.iter().any(|s| self.covered.contains(&s.m.id) && (cfg.monitor.is_empty() || s.m.name == cfg.monitor))
+    }
+
     pub fn look_around(&mut self) {
         let foreground = wins::foreground();
         // Start takes focus from the game. Keep checking the window it will return to.
@@ -2301,6 +2360,11 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
+        if was.wallpaper.path != now.wallpaper.path || was.wallpaper.monitor != now.wallpaper.monitor || was.wallpaper.quality != now.wallpaper.quality || was.wallpaper.fps != now.wallpaper.fps {
+            self.live_wallpaper();
+        } else if was.wallpaper.paused != now.wallpaper.paused {
+            self.live.pause(self.live_paused());
+        }
         if was.look != now.look || was.general.language != now.general.language {
             if was.look.font != now.look.font {
                 self.gfx.shared.set_family(&now.look.font);

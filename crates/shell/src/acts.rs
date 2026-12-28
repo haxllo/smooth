@@ -100,7 +100,8 @@ impl App {
             Act::HideApp(id) => self.set(|c| c.bar.hidden_apps.push(id)),
             Act::ChooseIcon(id) => {
                 self.close(false);
-                jobs::choose_icon(&self.link, id);
+                let owner = self.screens.iter().find(|s| s.m.id == at.monitor).map_or(0, |s| s.input);
+                jobs::choose_icon(&self.link, id, owner);
             }
             Act::ResetIcon(id) => self.set(|c| {
                 c.bar.icons.remove(&id);
@@ -341,9 +342,25 @@ impl App {
             }
             Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
 
-            Act::Wallpaper(p) => util::thread("set wallpaper", move || {
-                wallpaper::set(&p);
-            }),
+            Act::PickLiveWallpaper => {
+                if let Some(s) = self.screens.iter().find(|s| s.m.id == at.monitor) {
+                    let monitor = s.m.name.clone();
+                    let owner = s.input;
+                    let link = self.link.clone();
+                    self.choosing = true;
+                    util::thread("choose wallpaper", move || {
+                        let path = crate::pick::wallpaper(owner);
+                        link.send(crate::jobs::Msg::LivePicked(path, monitor));
+                    });
+                }
+            }
+            Act::StopLiveWallpaper => self.set(|c| c.wallpaper = Default::default()),
+            Act::Wallpaper(p) => {
+                self.set(|c| c.wallpaper = Default::default());
+                util::thread("set wallpaper", move || {
+                    wallpaper::set(&p);
+                });
+            }
             Act::ScreenDay(d) => {
                 self.st.screen_day = d.clamp(-59, 0);
                 self.dirty |= topic::VIEW | topic::SCREEN;

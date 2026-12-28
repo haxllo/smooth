@@ -356,8 +356,15 @@ impl Overlay {
         for &i in &active {
             let s = &*list[i];
             // The switcher gets an ink vote for its text and border, but the lens
-            // itself does not draw a pane under it.
+            // itself does not draw a pane under it; only its app-name pill is glass.
             if matches!(s.what, What::Switcher) {
+                if let Some(pill) = st.switch_pill.get() {
+                    let r = px(pill.offset(s.rect.x, s.rect.y), self.scale);
+                    if r.w > 1.0 && r.h > 1.0 {
+                        let wash = s.palette(st).lens_wash();
+                        panes.push(Pane { rect: r, radius: views::switcher::LABEL_H * 0.5 * self.scale, fade: 1.0, tint: [wash.r, wash.g, wash.b, wash.a] });
+                    }
+                }
                 continue;
             }
             let sh = s.glass.shape(now);

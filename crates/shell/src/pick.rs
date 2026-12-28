@@ -13,14 +13,23 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Blocks, so call it on its own thread.
-pub fn file() -> Option<String> {
+pub fn file(owner: isize) -> Option<String> {
+    choose(owner, tr("Picture"), w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp"))
+}
+
+pub fn wallpaper(owner: isize) -> Option<String> {
+    choose(owner, tr("Live wallpaper"), w!("*.mp4;*.m4v;*.wmv;*.mov;*.webm;*.mkv;*.avi;*.html;*.htm"))
+}
+
+fn choose(owner: isize, label: &str, filter: PCWSTR) -> Option<String> {
     unsafe {
         CoUninitialize();
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
-        let name = HSTRING::from(tr("Picture"));
-        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp") }]).ok()?;
-        d.Show(None).ok()?;
+        let name = HSTRING::from(label);
+        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: filter }]).ok()?;
+        let owner = (owner != 0).then(|| smooth_platform::util::hwnd(owner));
+        d.Show(owner).ok()?;
         d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(smooth_platform::util::take)
     }
 }
