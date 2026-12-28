@@ -6,7 +6,10 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::LibraryLoader::*;
-use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
+use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetWindowLongW, GetWindowPlacement, GetWindowRect, IsIconic, GWL_STYLE, SM_CXPADDEDBORDER, SM_CXSIZEFRAME, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED, WS_THICKFRAME,
+};
 use windows_numerics::Matrix3x2;
 
 type Shared = unsafe extern "system" fn(HWND, HWND, u32, *const DWM_THUMBNAIL_PROPERTIES, *mut c_void, *mut *mut c_void, *mut isize) -> HRESULT;
@@ -99,16 +102,54 @@ fn visible_inside(win: RECT, ext: RECT) -> Option<RECT> {
 }
 
 /// Full frame and visible part for the thumbnail source. Minimized windows are
-/// parked at their taskbar icon coordinates, while DWM keeps reporting the
-/// restored frame as the source size, so use that whole source directly.
-fn source_bounds(iconic: bool, plain: (i32, i32), win: RECT, has_rect: bool, ext: Option<RECT>) -> Option<(RECT, RECT)> {
-    let plain = (plain.0 > 0 && plain.1 > 0).then_some(RECT { left: 0, top: 0, right: plain.0, bottom: plain.1 });
+/// parked at their taskbar icon coordinates, while DWM keeps the restored
+/// frame's visible inset in its source coordinates.
+fn source_bounds(iconic: bool, plain: (i32, i32), win: RECT, has_rect: bool, ext: Option<RECT>, minimized_max_border: Option<i32>) -> Option<(RECT, RECT)> {
+    let whole = (plain.0 > 0 && plain.1 > 0).then_some(RECT { left: 0, top: 0, right: plain.0, bottom: plain.1 })?;
     if iconic {
-        return plain.map(|p| (p, p));
+        // A minimized window is parked at a tiny taskbar-sized rect, so its
+        // extended frame bounds cannot describe the restored frame. DWM still
+        // keeps the snapped frame's top-left inset inside the shared surface.
+        // A window minimized from maximized keeps its maximized (oversized) frame.
+        let mut seen = whole;
+        let inset = match minimized_max_border {
+            Some(b) => Some((b, b)),
+            None if has_rect => ext.and_then(|e| {
+                let (dx, dy) = (e.left - win.left, e.top - win.top);
+                let (ww, wh) = (win.right - win.left, win.bottom - win.top);
+                ((0..=ww).contains(&dx) && (0..=wh).contains(&dy)).then_some((dx, dy))
+            }),
+            None => None,
+        };
+        if let Some((dx, dy)) = inset {
+            seen.left = dx;
+            seen.top = dy;
+            seen.right = dx + plain.0;
+            seen.bottom = dy + plain.1;
+        }
+        return Some((whole, seen));
     }
-    let full = if has_rect && win.right > win.left && win.bottom > win.top { RECT { left: 0, top: 0, right: win.right - win.left, bottom: win.bottom - win.top } } else { plain? };
+    let full = if has_rect && win.right > win.left && win.bottom > win.top { RECT { left: 0, top: 0, right: win.right - win.left, bottom: win.bottom - win.top } } else { whole };
     let seen = ext.and_then(|e| visible_inside(win, e)).unwrap_or(full);
     Some((full, seen))
+}
+
+/// Inset of a maximized window's visible frame inside its oversized window rect.
+fn restored_maximized_border(hwnd: HWND) -> Option<i32> {
+    unsafe {
+        if GetWindowLongW(hwnd, GWL_STYLE) as u32 & WS_THICKFRAME.0 == 0 {
+            return None;
+        }
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(hwnd, &mut p).is_err() || p.flags.0 & WPF_RESTORETOMAXIMIZED.0 == 0 {
+            return None;
+        }
+        let dpi = match GetDpiForWindow(hwnd) {
+            0 => 96,
+            d => d,
+        };
+        Some(GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)).filter(|b| *b > 0)
+    }
 }
 
 /// Fit `src` into `at`. Cover fills the whole slot and crops the excess;
@@ -282,7 +323,9 @@ impl Thumbs {
             let ext = DwmGetWindowAttribute(source, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ext as *mut _ as _, size_of::<RECT>() as u32).is_ok().then_some(ext);
             // The full window rect includes invisible resize borders; aim the thumbnail
             // at the visible frame so no transparent strip shows around the picture.
-            let Some((full, seen)) = source_bounds(IsIconic(source).as_bool(), (plain_size.cx, plain_size.cy), wr, has_rect, ext) else {
+            let iconic = IsIconic(source).as_bool();
+            let max_min = if iconic { restored_maximized_border(source) } else { None };
+            let Some((full, seen)) = source_bounds(iconic, (plain_size.cx, plain_size.cy), wr, has_rect, ext, max_min) else {
                 let _ = DwmUnregisterThumbnail(plain);
                 return None;
             };
@@ -466,15 +509,18 @@ mod tests {
     }
 
     #[test]
-    fn minimized_source_uses_the_whole_dwm_frame() {
+    fn minimized_source_keeps_the_frame_inset() {
         let parked = RECT { left: -32000, top: -32000, right: -31840, bottom: -31972 };
         let parked_ext = RECT { left: -31993, top: -32000, right: -31847, bottom: -31972 };
-        let (full, seen) = source_bounds(true, (886, 593), parked, true, Some(parked_ext)).unwrap();
+        let (full, seen) = source_bounds(true, (886, 593), parked, true, Some(parked_ext), None).unwrap();
         assert_eq!((full.left, full.top, full.right, full.bottom), (0, 0, 886, 593));
-        assert_eq!(seen, full);
+        assert_eq!((seen.left, seen.top, seen.right, seen.bottom), (7, 0, 893, 593));
+        // A window minimized from maximized keeps the maximized oversize frame.
+        let (_, seen) = source_bounds(true, (1920, 1022), parked, true, Some(parked_ext), Some(8)).unwrap();
+        assert_eq!((seen.left, seen.top, seen.right, seen.bottom), (8, 8, 1928, 1030));
         let win = RECT { left: 0, top: 0, right: 900, bottom: 600 };
         let ext = RECT { left: 7, top: 0, right: 893, bottom: 593 };
-        let (full, seen) = source_bounds(false, (886, 593), win, true, Some(ext)).unwrap();
+        let (full, seen) = source_bounds(false, (886, 593), win, true, Some(ext), None).unwrap();
         assert_eq!((full.right, full.bottom), (900, 600));
         assert_eq!((seen.left, seen.top, seen.right, seen.bottom), (7, 0, 893, 593));
     }
