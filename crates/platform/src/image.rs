@@ -90,10 +90,39 @@ fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<
             s.Initialize(&src, w, h, WICBitmapInterpolationModeFant)?;
             src = s.cast()?;
         }
-        let c = f.CreateFormatConverter()?;
-        c.Initialize(&src, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom)?;
-        let mut bgra = vec![0u8; w as usize * h as usize * 4];
-        c.CopyPixels(std::ptr::null(), w * 4, &mut bgra)?;
+        // Try several formats in order: JPEG decoders often reject premultiplied-alpha
+        // conversion for progressive JPEGs, CMYK source, or tricky EXIF/ICC data.
+        // PBGRA first (best quality for compositing), then plain BGRA as fallback.
+        let fmt_pbgra: GUID = GUID_WICPixelFormat32bppPBGRA;
+        let fmt_bggra: GUID = GUID_WICPixelFormat32bppBGRA;
+        let mut bgra: Option<Vec<u8>> = None;
+        for fmt in [&fmt_pbgra, &fmt_bggra] {
+            // Clone from original source each time so the scaler always sees the same input
+            let mut s = src.clone();
+            s.GetSize(&mut w, &mut h)?;
+            if w == 0 || h == 0 { continue; }
+            // Re-apply scaling from the ORIGINAL source so all iterations get consistent sizes
+            if max > 0 && w.max(h) > max {
+                let k = max as f64 / w.max(h) as f64;
+                let nw = ((w as f64 * k) as u32).max(1);
+                let nh = ((h as f64 * k) as u32).max(1);
+                let sc2 = f.CreateBitmapScaler()?;
+                sc2.Initialize(&s, nw, nh, WICBitmapInterpolationModeFant)?;
+                s = sc2.cast()?;
+                w = nw;
+                h = nh;
+            }
+            let sc = f.CreateFormatConverter()?;
+            if sc.Initialize(&s, fmt, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).is_err() {
+                continue;
+            }
+            let mut pixels = vec![0u8; w as usize * h as usize * 4];
+            if sc.CopyPixels(std::ptr::null(), w * 4, &mut pixels).is_ok() {
+                bgra = Some(pixels);
+                break;
+            }
+        }
+        let bgra = bgra.ok_or_else(|| Error::from(E_FAIL))?;
         Ok(Pixels { w, h, bgra })
     }
 }

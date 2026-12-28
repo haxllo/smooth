@@ -18,7 +18,7 @@ pub fn file(owner: isize) -> Option<String> {
 }
 
 pub fn wallpaper(owner: isize) -> Option<String> {
-    choose(owner, tr("Live wallpaper"), w!("*.mp4;*.m4v;*.wmv;*.mov;*.webm;*.mkv;*.avi;*.html;*.htm"))
+    choose(owner, tr("Live wallpaper"), w!("*.mp4;*.m4v;*.wmv;*.mov;*.webm;*.mkv;*.avi;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff"))
 }
 
 fn choose(owner: isize, label: &str, filter: PCWSTR) -> Option<String> {

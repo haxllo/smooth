@@ -1,17 +1,18 @@
-//! Pure logic for live video wallpapers: extension filtering, URL encoding,
+//! Pure logic for desktop wallpapers: extension filtering, image/video cover crop, URL encoding,
 //! auto-pause decisions, and restore state encoding.
 use std::path::Path;
 
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "wmv", "avi", "m4v"];
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "webp", "gif", "tif", "tiff"];
 
 /// Returns `true` if `path` has a supported local video file extension.
 pub fn is_video_path(path: &str) -> bool {
     Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| VIDEO_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
-/// Returns `true` if `path` is an HTML wallpaper entry point.
-pub fn is_html_path(path: &str) -> bool {
-    Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"))
+/// Returns `true` if `path` has a supported local image wallpaper extension.
+pub fn is_image_path(path: &str) -> bool {
+    Path::new(path).extension().and_then(|e| e.to_str()).is_some_and(|e| IMAGE_EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
 }
 
 /// Decides whether live wallpaper playback should be paused right now.
@@ -72,6 +73,18 @@ pub fn cover_source_rect(src_w: u32, src_h: u32, dst_w: i32, dst_h: i32) -> (f32
     }
 }
 
+/// Pixel source rectangle `(x, y, w, h)` that covers a `(dst_w, dst_h)` surface without distortion.
+pub fn cover_source_pixels(src_w: u32, src_h: u32, dst_w: i32, dst_h: i32) -> (i32, i32, i32, i32) {
+    if src_w == 0 || src_h == 0 {
+        return (0, 0, src_w as i32, src_h as i32);
+    }
+    let (l, t, r, b) = cover_source_rect(src_w, src_h, dst_w, dst_h);
+    let (sw, sh) = (src_w as i32, src_h as i32);
+    let (x0, y0, x1, y1) = ((l * sw as f32).round() as i32, (t * sh as f32).round() as i32, (r * sw as f32).round() as i32, (b * sh as f32).round() as i32);
+    let (w, h) = ((x1 - x0).clamp(1, sw), (y1 - y0).clamp(1, sh));
+    (x0.clamp(0, sw - w), y0.clamp(0, sh - h), w, h)
+}
+
 /// Human-readable error category for a Media Foundation `MF_MEDIA_ENGINE_ERR` code.
 pub fn media_error_label(code: u16) -> &'static str {
     match code {
@@ -95,10 +108,10 @@ mod tests {
         assert!(is_video_path("demo.Mov"));
         assert!(!is_video_path(r"C:\Walls\photo.jpg"));
         assert!(!is_video_path(""));
-        assert!(is_html_path(r"C:\Walls\index.HTML"));
-        assert!(is_html_path(r"C:\Walls\page.htm"));
-        assert!(!is_html_path(r"C:\Walls\index.js"));
-        assert!(!is_html_path(""));
+        assert!(is_image_path(r"C:\Walls\photo.jpg"));
+        assert!(is_image_path("art/SCENE.PNG"));
+        assert!(!is_image_path(r"C:\Walls\night.mp4"));
+        assert!(!is_image_path(""));
     }
 
     #[test]
@@ -126,5 +139,13 @@ mod tests {
         // Portrait video on landscape screen crops vertically.
         let (l, t, r, b) = cover_source_rect(1080, 1920, 1080, 1080);
         assert!(l == 0.0 && r == 1.0 && t > 0.2 && b < 0.8);
+    }
+
+    #[test]
+    fn cover_source_pixels_crops_centered_inside_the_image() {
+        assert_eq!(cover_source_pixels(1920, 1080, 1920, 1080), (0, 0, 1920, 1080));
+        assert_eq!(cover_source_pixels(3840, 1080, 1920, 1080), (960, 0, 1920, 1080));
+        assert_eq!(cover_source_pixels(1080, 1920, 1080, 1080), (0, 420, 1080, 1080));
+        assert_eq!(cover_source_pixels(0, 1080, 1920, 1080), (0, 0, 0, 1080));
     }
 }

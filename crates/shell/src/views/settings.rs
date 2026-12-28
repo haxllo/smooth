@@ -243,22 +243,12 @@ fn rows(l: &mut List, p: Page) {
             accent(l);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
             l.section(tr("Live wallpaper"));
-            l.button(tr("Desktop wallpaper"), tr("Choose a local video or HTML project for this display"), tr("Choose"), Act::PickLiveWallpaper);
+            l.button(tr("Desktop wallpaper"), tr("Choose a local video or image for this display"), tr("Choose"), Act::PickLiveWallpaper);
             if !cfg.wallpaper.path.is_empty() {
                 l.note(&format!("{} · {}", cfg.wallpaper.monitor, cfg.wallpaper.path));
-                if smooth_core::wallpaper::is_html_path(&cfg.wallpaper.path) {
-                    l.pick(
-                        tr("Quality"),
-                        "",
-                        picks!(cfg.wallpaper.quality, wallpaper.quality; tr("Default") => HtmlQuality::Default, tr("Low") => HtmlQuality::Low, tr("Medium") => HtmlQuality::Medium, tr("High") => HtmlQuality::High),
-                    );
-                    l.pick(
-                        tr("Frame rate"),
-                        "",
-                        picks!(cfg.wallpaper.fps, wallpaper.fps; tr("Default") => HtmlFps::Default, "30" => HtmlFps::Fps30, "60" => HtmlFps::Fps60, tr("Max") => HtmlFps::Max),
-                    );
+                if !smooth_core::wallpaper::is_image_path(&cfg.wallpaper.path) {
+                    l.toggle(tr("Pause wallpaper"), "", cfg.wallpaper.paused, |c| c.wallpaper.paused ^= true);
                 }
-                l.toggle(tr("Pause wallpaper"), "", cfg.wallpaper.paused, |c| c.wallpaper.paused ^= true);
                 l.button(tr("Windows wallpaper"), "", tr("Restore"), Act::StopLiveWallpaper);
             }
             l.section(tr("Motion"));

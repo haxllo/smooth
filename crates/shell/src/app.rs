@@ -657,9 +657,6 @@ impl App {
             Tick::Look => {
                 self.look_around();
                 self.live.pause(self.live_paused());
-                if let Some(e) = self.live.check() {
-                    self.say(tr("Live wallpaper"), &e);
-                }
                 self.after(Tick::Look, 2000);
             }
             Tick::Cover => taskbar::cover_again(),
@@ -1369,17 +1366,6 @@ impl App {
                         c.wallpaper.monitor = monitor;
                         c.wallpaper.paused = false;
                     });
-                }
-            }
-            Msg::LiveReady(generation, hwnd) => {
-                if let Err(e) = self.live.attach(generation, hwnd) {
-                    self.live.failed(generation, e.clone());
-                    self.say(tr("Live wallpaper"), &e);
-                }
-            }
-            Msg::LiveFailed(generation, e) => {
-                if let Some(e) = self.live.failed(generation, e) {
-                    self.say(tr("Live wallpaper"), &e);
                 }
             }
             Msg::LiveVideo(generation, event) => {
@@ -2360,7 +2346,7 @@ impl App {
         }
         self.unsaved.config = true;
         self.after(Tick::Save, 400);
-        if was.wallpaper.path != now.wallpaper.path || was.wallpaper.monitor != now.wallpaper.monitor || was.wallpaper.quality != now.wallpaper.quality || was.wallpaper.fps != now.wallpaper.fps {
+        if was.wallpaper.path != now.wallpaper.path || was.wallpaper.monitor != now.wallpaper.monitor {
             self.live_wallpaper();
         } else if was.wallpaper.paused != now.wallpaper.paused {
             self.live.pause(self.live_paused());

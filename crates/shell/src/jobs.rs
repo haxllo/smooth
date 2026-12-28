@@ -67,8 +67,6 @@ pub enum Msg {
     Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>),
     Wallpapers(Vec<String>),
     LivePicked(Option<String>, String),
-    LiveReady(u64, isize),
-    LiveFailed(u64, String),
     LiveVideo(u64, os::live_wallpaper::Event),
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
