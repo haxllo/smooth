@@ -6,7 +6,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::System::LibraryLoader::*;
-use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsIconic};
 use windows_numerics::Matrix3x2;
 
 type Shared = unsafe extern "system" fn(HWND, HWND, u32, *const DWM_THUMBNAIL_PROPERTIES, *mut c_void, *mut *mut c_void, *mut isize) -> HRESULT;
@@ -98,14 +98,17 @@ fn visible_inside(win: RECT, ext: RECT) -> Option<RECT> {
     (r.right > r.left && r.bottom > r.top).then_some(r)
 }
 
-fn visible_source(h: HWND) -> Option<RECT> {
-    unsafe {
-        let mut win = RECT::default();
-        let mut ext = RECT::default();
-        GetWindowRect(h, &mut win).ok()?;
-        DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ext as *mut _ as _, size_of::<RECT>() as u32).ok()?;
-        visible_inside(win, ext)
+/// Full frame and visible part for the thumbnail source. Minimized windows are
+/// parked at their taskbar icon coordinates, while DWM keeps reporting the
+/// restored frame as the source size, so use that whole source directly.
+fn source_bounds(iconic: bool, plain: (i32, i32), win: RECT, has_rect: bool, ext: Option<RECT>) -> Option<(RECT, RECT)> {
+    let plain = (plain.0 > 0 && plain.1 > 0).then_some(RECT { left: 0, top: 0, right: plain.0, bottom: plain.1 });
+    if iconic {
+        return plain.map(|p| (p, p));
     }
+    let full = if has_rect && win.right > win.left && win.bottom > win.top { RECT { left: 0, top: 0, right: win.right - win.left, bottom: win.bottom - win.top } } else { plain? };
+    let seen = ext.and_then(|e| visible_inside(win, e)).unwrap_or(full);
+    Some((full, seen))
 }
 
 /// Fit `src` into `at`. Cover fills the whole slot and crops the excess;
@@ -274,18 +277,15 @@ impl Thumbs {
             let plain = DwmRegisterThumbnail(win, source).ok()?;
             let plain_size = DwmQueryThumbnailSourceSize(plain).unwrap_or_default();
             let mut wr = RECT::default();
-            let has_rect = GetWindowRect(source, &mut wr).is_ok() && wr.right > wr.left && wr.bottom > wr.top;
-            let full = if has_rect {
-                RECT { left: 0, top: 0, right: wr.right - wr.left, bottom: wr.bottom - wr.top }
-            } else if plain_size.cx > 0 && plain_size.cy > 0 {
-                RECT { left: 0, top: 0, right: plain_size.cx, bottom: plain_size.cy }
-            } else {
+            let has_rect = GetWindowRect(source, &mut wr).is_ok();
+            let mut ext = RECT::default();
+            let ext = DwmGetWindowAttribute(source, DWMWA_EXTENDED_FRAME_BOUNDS, &mut ext as *mut _ as _, size_of::<RECT>() as u32).is_ok().then_some(ext);
+            // The full window rect includes invisible resize borders; aim the thumbnail
+            // at the visible frame so no transparent strip shows around the picture.
+            let Some((full, seen)) = source_bounds(IsIconic(source).as_bool(), (plain_size.cx, plain_size.cy), wr, has_rect, ext) else {
                 let _ = DwmUnregisterThumbnail(plain);
                 return None;
             };
-            // The full window rect includes invisible resize borders; aim the thumbnail
-            // at the visible frame so no transparent strip shows around the picture.
-            let seen = visible_source(source).unwrap_or(full);
             if rounded {
                 if let (Some(f), Some(t)) = (shared(), self.tree()) {
                     const ENABLE_3D: u32 = 0x400_0000;
@@ -463,6 +463,20 @@ mod tests {
         // Mismatched coordinate spaces are rejected instead of producing a magnified crop.
         let elsewhere = RECT { left: -32000, top: -32000, right: -30080, bottom: -30978 };
         assert!(visible_inside(win, elsewhere).is_none());
+    }
+
+    #[test]
+    fn minimized_source_uses_the_whole_dwm_frame() {
+        let parked = RECT { left: -32000, top: -32000, right: -31840, bottom: -31972 };
+        let parked_ext = RECT { left: -31993, top: -32000, right: -31847, bottom: -31972 };
+        let (full, seen) = source_bounds(true, (886, 593), parked, true, Some(parked_ext)).unwrap();
+        assert_eq!((full.left, full.top, full.right, full.bottom), (0, 0, 886, 593));
+        assert_eq!(seen, full);
+        let win = RECT { left: 0, top: 0, right: 900, bottom: 600 };
+        let ext = RECT { left: 7, top: 0, right: 893, bottom: 593 };
+        let (full, seen) = source_bounds(false, (886, 593), win, true, Some(ext)).unwrap();
+        assert_eq!((full.right, full.bottom), (900, 600));
+        assert_eq!((seen.left, seen.top, seen.right, seen.bottom), (7, 0, 893, 593));
     }
 
     #[test]
