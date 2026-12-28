@@ -1156,13 +1156,10 @@ impl App {
             VK_UP | VK_DOWN => return self.choose(if k == VK_UP { -1 } else { 1 }),
             VK_DELETE => {
                 if let Some(h) = self.st.switch.get(self.st.selected).copied() {
-                    wins::close(h);
-                    self.st.wins.retain(|x| x.hwnd != h);
-                    self.st.switch.retain(|x| *x != h);
-                    self.switch_all.retain(|x| *x != h);
-                    self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
-                    self.snap_switch();
-                    self.dirty |= topic::ALL;
+                    // Ctrl closes every window of the app; Del closes just this one.
+                    let ctrl = unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) < 0 };
+                    let list = if ctrl { app_windows(&self.st.wins, &self.st.owner, h) } else { None }.unwrap_or_else(|| vec![h]);
+                    self.close_windows(&list);
                 }
                 return;
             }
@@ -1277,6 +1274,13 @@ impl App {
     }
 }
 
+/// Every listed window of the same app as `h`, if `h` belongs to one.
+fn app_windows(wins: &[smooth_platform::wins::Win], owner: &std::collections::HashMap<isize, String>, h: isize) -> Option<Vec<isize>> {
+    let id = owner.get(&h)?;
+    let list: Vec<isize> = wins.iter().filter(|w| owner.get(&w.hwnd) == Some(id)).map(|w| w.hwnd).collect();
+    list.contains(&h).then_some(list)
+}
+
 fn first_tray<'a>(mut spots: impl Iterator<Item = (Place, &'a Act)>) -> Option<Place> {
     spots.find_map(|(p, a)| matches!(a, Act::Tray(_)).then_some(p))
 }
@@ -1333,6 +1337,16 @@ mod tests {
         assert_eq!(answer(Some((&home, 1)), &start, 2, true), Answer::Move);
         assert_eq!(answer(Some((&start, 1)), &clips, 1, false), Answer::Open);
         assert_eq!(answer(Some((&clips, 1)), &clips, 2, false), Answer::Move);
+    }
+
+    #[test]
+    fn ctrl_delete_closes_every_window_of_the_app() {
+        let win = |hwnd, pid| smooth_platform::wins::Win { hwnd, title: String::new(), aumid: String::new(), exe: String::new(), pid, minimized: false, monitor: 0 };
+        let wins = [win(1, 10), win(2, 20), win(3, 10)];
+        let owner = std::collections::HashMap::from([(1, "app:A".to_string()), (2, "app:B".to_string()), (3, "app:A".to_string())]);
+        assert_eq!(app_windows(&wins, &owner, 1), Some(vec![1, 3]));
+        assert_eq!(app_windows(&wins, &owner, 2), Some(vec![2]));
+        assert_eq!(app_windows(&wins, &owner, 9), None);
     }
 
     #[test]

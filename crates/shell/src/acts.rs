@@ -130,15 +130,7 @@ impl App {
                 wins::activate(h);
             }
             Act::ShowDesktop => self.show_desktop(),
-            Act::CloseWindow(h) => {
-                wins::close(h);
-                self.st.wins.retain(|x| x.hwnd != h);
-                self.st.switch.retain(|x| *x != h);
-                self.switch_all.retain(|x| *x != h);
-                self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
-                self.dirty |= topic::ALL;
-                self.after(Tick::Windows, 200);
-            }
+            Act::CloseWindow(h) => self.close_windows(&[h]),
 
             Act::Media(c) => {
                 if c == media::Cmd::Toggle {
@@ -441,6 +433,19 @@ impl App {
                 }
             }),
         }
+    }
+
+    pub fn close_windows(&mut self, list: &[isize]) {
+        for h in list {
+            wins::close(*h);
+        }
+        self.st.wins.retain(|x| !list.contains(&x.hwnd));
+        self.st.switch.retain(|x| !list.contains(x));
+        self.switch_all.retain(|x| !list.contains(x));
+        self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
+        self.snap_switch();
+        self.dirty |= topic::ALL;
+        self.after(Tick::Windows, 200);
     }
 
     fn windows_of(&self, id: &str, monitor: isize) -> Vec<isize> {
