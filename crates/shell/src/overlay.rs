@@ -631,7 +631,9 @@ impl Overlay {
                 }
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
-                    s.glass.pop_out(motion.popover().mul_f32(0.8))?;
+                    // Leaving is quicker than arriving: the arrival curve already lands softly,
+                    // and at this length its long tail is over before it can read as a hang.
+                    s.glass.pop_out(motion.popover().mul_f32(0.5))?;
                     self.leaving.push((s, None));
                 }
                 (None, None) => {}

@@ -176,8 +176,10 @@ impl Motion {
         self.spring(15.0, 0.78)
     }
     /// Shrinking back never overshoots: a bounce on the way out reads as a glitch.
+    /// Stiffer than it used to be: a critically damped spring at 19 still had tens of
+    /// pixels to go 300 ms in, and that creep at the end read as a slow hide.
     pub fn retreat(&self) -> Option<Spring> {
-        self.spring(19.0, 1.0)
+        self.spring(27.0, 1.0)
     }
     /// Selection rings, dragged things finding their place, icon magnification.
     pub fn follow(&self) -> Option<Spring> {
