@@ -6,6 +6,7 @@ use smooth_core::i18n::tr;
 use smooth_core::{rect, Rect};
 
 const PAD: f32 = 12.0;
+const CLOSE_H: f32 = 34.0;
 const FILTER_H: f32 = 40.0;
 const LABEL_GAP: f32 = 20.0;
 pub const LABEL_H: f32 = 38.0;
@@ -25,7 +26,7 @@ fn panel_size(n: usize, filter: bool, ctx: Ctx) -> (f32, f32) {
     }
     let (bw, bh) = cards(ctx);
     let w = (bw * 3.54 + 2.0 * PAD).min(ctx.w - 24.0);
-    let h = extra + PAD + bh + LABEL_GAP + LABEL_H + PAD;
+    let h = extra + CLOSE_H + bh + LABEL_GAP + LABEL_H + PAD;
     (w, h)
 }
 
@@ -54,7 +55,7 @@ pub fn draw(ui: &mut Ui) {
     let area = ui.p.area();
     st.switch_pill.set(None);
     let filter = !st.draft(Field::Filter).is_empty();
-    let mut top = PAD;
+    let mut top = CLOSE_H;
     if filter {
         let mut f = rect(area.x, area.y + 2.0, area.w, 34.0).center((area.w - 2.0 * PAD).min(420.0), 34.0);
         ui.p.fill(f, 17.0, c.solid.alpha(0.92));
@@ -71,7 +72,10 @@ pub fn draw(ui: &mut Ui) {
     }
     let (bw, bh) = cards(ui.ctx);
     let center = (area.cx(), area.y + top + bh / 2.0);
-    for (i, off) in st.window_wheel.visible(n) {
+    let mut close = None;
+    let mut cards = st.window_wheel.visible(n);
+    cards.sort_unstable_by_key(|c| c.0);
+    for (i, off) in cards {
         let hwnd = st.switch[i];
         let Some(win) = st.wins.iter().find(|x| x.hwnd == hwnd) else { continue };
         let r = place(center, bw, bh, off);
@@ -88,6 +92,8 @@ pub fn draw(ui: &mut Ui) {
         }
         if chosen {
             ui.p.stroke(r.inset(-4.0, -4.0), 13.0, 2.5, c.accent);
+        } else if st.pointed == Some(hwnd) {
+            ui.p.stroke(r.inset(-3.0, -3.0), 12.0, 1.5, c.text.alpha(0.85));
         } else {
             ui.p.stroke(r.inset(-1.0, -1.0), 10.0, 1.0, Color::WHITE.alpha(0.35));
         }
@@ -102,6 +108,10 @@ pub fn draw(ui: &mut Ui) {
         let s = ui.spot(r, &win.title, 12.0, Act::Window(hwnd));
         s.role = Role::Radio(i == st.selected);
         s.glow = None;
+        if st.pointed == Some(hwnd) && r.w >= 32.0 {
+            // Live thumbnails sit above the UI. Keep the button just outside the picture.
+            close = Some((rect(r.right() - 30.0, r.y - CLOSE_H, 30.0, CLOSE_H), format!("{} {}", tr("Close"), win.title), hwnd));
+        }
         let badge = (off.abs().min(1.0) * 30.0).min(r.w * 0.35);
         if badge >= 10.0 && !id.is_empty() {
             let b = rect(r.cx() - badge / 2.0, r.bottom() + 8.0, badge, badge);
@@ -109,6 +119,13 @@ pub fn draw(ui: &mut Ui) {
             ui.p.stroke(b, badge * 0.5, 1.0, c.line);
             ui.picture(&IconRef::App(id), b.inset(badge * 0.18, badge * 0.18));
         }
+    }
+
+    if let Some((b, label, hwnd)) = close {
+        let dot = b.center(26.0, 26.0).offset(0.0, -2.0);
+        ui.p.fill(dot, 13.0, c.solid.alpha(0.94));
+        ui.p.icon(g::CLOSE, dot, 14.0, c.text);
+        ui.spot(b, &label, 14.0, Act::CloseWindow(hwnd));
     }
 
     // Pin the caption below the whole strip. It stays legible even when key repeat
@@ -162,32 +179,58 @@ mod tests {
         }
     }
 
-    #[test]
-    fn minimized_windows_have_a_picture_too() {
+    /// Draw the windows given as (window, app, minimized), and say which have a live picture.
+    fn drawn(st: &mut State, windows: &[(isize, &str, bool)]) -> Vec<isize> {
+        out(st, windows).thumbs.iter().map(|t| t.0).collect()
+    }
+    fn out(st: &mut State, windows: &[(isize, &str, bool)]) -> Out {
         use windows::Win32::System::WinRT::*;
         // The compositor wants one on its thread.
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
         let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
-        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
-        let mut st = State::new(Default::default(), look);
-        for (hwnd, minimized) in [(1, false), (2, true)] {
-            st.wins.push(smooth_platform::wins::Win { hwnd, title: "Files".into(), aumid: String::new(), exe: String::new(), pid: 1, minimized, monitor: 0 });
+        for &(hwnd, id, minimized) in windows {
+            st.wins.push(smooth_platform::wins::Win { hwnd, title: "Files".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized, monitor: 0 });
+            st.owner.insert(hwnd, id.into());
             st.switch.push(hwnd);
         }
+        let st = &*st;
         let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
-        let (w, h) = size(&st, ctx);
-        let mut shown = vec![];
+        let (w, h) = size(st, ctx);
+        let mut out = Out::default();
         let gfx = smooth_compose::Gfx::new().unwrap();
         gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
             p.inner(rect(0.0, 0.0, w, h), |p| {
-                let mut ui = Ui::new(p, &st, ctx);
+                let mut ui = Ui::new(p, st, ctx);
                 draw(&mut ui);
-                shown = ui.out.thumbs.iter().map(|t| t.0).collect();
+                out = ui.done();
             })
         })
         .unwrap();
-        assert_eq!(shown.len(), 2, "minimized windows ask DWM for their last picture too");
-        assert!(shown.contains(&1) && shown.contains(&2));
+        out
+    }
+    fn state() -> State {
+        let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };
+        State::new(Default::default(), look)
+    }
+    #[test]
+    fn minimized_windows_have_a_picture_too() {
+        assert_eq!(drawn(&mut state(), &[(1, "", false), (2, "", true)]), [1, 2]);
+    }
+    #[test]
+    fn the_window_under_the_pointer_can_be_closed() {
+        let mut st = state();
+        st.pointed = Some(1);
+        let is = out(&mut st, &[(1, "", false), (2, "", false)]).spots.into_iter().map(|s| s.act).collect::<Vec<_>>();
+        assert!(matches!(is[..], [Act::Window(1), Act::Window(2), Act::CloseWindow(1)]), "the windows keep their places");
+    }
+    #[test]
+    fn a_chosen_icon_is_shown_here_too() {
+        let mut st = state();
+        st.cfg.bar.icons.insert("a".into(), r"C:\a.png".into());
+        drawn(&mut st, &[(1, "a", false), (2, "b", false)]);
+        let mut asked: Vec<String> = st.wanted.borrow_mut().drain().collect();
+        asked.sort();
+        assert_eq!(asked, [r"C:\a.png", "a", "b"], "its own one as well, until the chosen one is there");
     }
 
     #[test]
