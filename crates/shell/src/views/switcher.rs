@@ -131,17 +131,7 @@ pub fn draw(ui: &mut Ui) {
     let pill = rect(center.0 - pw / 2.0, center.1 + bh / 2.0 + LABEL_GAP, pw, LABEL_H);
     // The live lens draws the frosted capsule under this content when it is running.
     st.switch_pill.set(Some(pill));
-    let lens = st.lens_live.get();
-    if lens {
-        ui.p.fill(pill, LABEL_H / 2.0, c.solid.alpha(0.18));
-        ui.p.fill_gradient(
-            pill,
-            LABEL_H / 2.0,
-            &[(0.0, Color::WHITE.alpha(if c.dark { 0.18 } else { 0.36 })), (0.48, Color::WHITE.alpha(0.0)), (1.0, Color::BLACK.alpha(if c.dark { 0.10 } else { 0.04 }))],
-            false,
-        );
-        ui.p.stroke(pill, LABEL_H / 2.0, 1.0, if c.dark { Color::WHITE.alpha(0.30) } else { Color::BLACK.alpha(0.20) });
-    } else {
+    if !st.lens_live.get() {
         ui.p.fill(pill.inset(-2.0, -2.0), LABEL_H / 2.0 + 2.0, Color::BLACK.alpha(0.12));
         ui.p.fill(pill, LABEL_H / 2.0, c.solid.alpha(if c.dark { 0.86 } else { 0.90 }));
         ui.p.stroke(pill, LABEL_H / 2.0, 1.0, c.line);
