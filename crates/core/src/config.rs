@@ -152,9 +152,19 @@ pub struct Config {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LiveWallpaper {
+    /// Only this folder feeds the picker. Empty uses Pictures\Wallpapers.
+    pub folder: String,
     pub path: String,
     pub monitor: String,
     pub paused: bool,
+}
+
+impl LiveWallpaper {
+    pub fn restore(&mut self) {
+        self.path.clear();
+        self.monitor.clear();
+        self.paused = false;
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -580,6 +590,13 @@ mod tests {
     fn old_html_wallpaper_keys_are_ignored() {
         let c = Config::parse("[wallpaper]\npath = \"C:\\\\Walls\\\\loop.mp4\"\nquality = \"high\"\nfps = \"fps30\"\n");
         assert_eq!(c.wallpaper.path, r"C:\Walls\loop.mp4");
+        assert!(c.wallpaper.folder.is_empty());
+    }
+    #[test]
+    fn restoring_the_desktop_preserves_the_wallpaper_folder() {
+        let mut c = Config::parse("[wallpaper]\nfolder = 'D:\\Art'\npath = 'D:\\Art\\rain.mp4'\nmonitor = 'display'\npaused = true");
+        c.wallpaper.restore();
+        assert_eq!(c.wallpaper, LiveWallpaper { folder: r"D:\Art".into(), ..Default::default() });
     }
     #[test]
     fn a_broken_file_is_kept() {

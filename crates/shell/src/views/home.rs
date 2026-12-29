@@ -142,6 +142,7 @@ fn player_target(st: &State, source: &str) -> Option<Act> {
 }
 
 fn media(ui: &mut Ui, r: Rect) {
+    use smooth_platform::media::{Button, Cmd};
     let (st, c) = (ui.st, ui.c);
     let Some(t) = &st.track else { return };
     let tint = music_color(st, c.accent);
@@ -162,15 +163,41 @@ fn media(ui: &mut Ui, r: Rect) {
     }
     a.cut_left(14.0);
     let mut top = a.cut_top(40.0);
+    let app = match &open {
+        Some(Act::App(id) | Act::Launch(id)) => st.app_name(id),
+        _ => st.app_name(&t.app),
+    };
     if t.sources > 1 {
-        let b = top.cut_right(30.0);
-        ui.icon_button(rect(b.x, b.y, 28.0, 28.0), g::CAST, tr("Another player"), Act::Media(smooth_platform::media::Cmd::Other));
+        let count = format!("{} / {}", t.source, t.sources);
+        let width = ui.p.measure(&count, 12.0, 600).ceil() + 60.0;
+        let b = top.cut_right(width);
+        top.cut_right(8.0);
+        ui.p.fill(b.inset(0.0, 5.0), 15.0, c.track);
+        ui.center(&count, b, 12.0, 600, c.text);
+        for (step, glyph, label) in [(-1, g::LEFT, tr("Previous")), (1, g::RIGHT, tr("Next"))] {
+            let x = if step == -1 { b.x } else { b.right() - 28.0 };
+            ui.p.icon(glyph, rect(x, b.y, 28.0, b.h), 11.0, c.text);
+            let hit = rect(if step == -1 { b.x } else { b.cx() }, b.y, b.w / 2.0, b.h);
+            let s = ui.spot(hit, &format!("{} · {}", tr("Another player"), label), 15.0, Act::Media(Cmd::Cycle(step)));
+            s.detail = format!("{app} · {count}");
+            s.tip = Some(s.label.clone());
+        }
     }
-    let artist = if t.artist.is_empty() { tr("Unknown artist") } else { &t.artist };
+    let artist = if t.sources > 1 && !app.is_empty() {
+        if t.artist.is_empty() {
+            app
+        } else {
+            format!("{app} · {}", t.artist)
+        }
+    } else if t.artist.is_empty() {
+        tr("Unknown artist").to_string()
+    } else {
+        t.artist.clone()
+    };
     ui.text(&t.title, rect(top.x, top.y, top.w, 21.0), 14.5, 600, c.text);
-    ui.text(artist, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
+    ui.text(&artist, rect(top.x, top.y + 20.0, top.w, 18.0), 12.5, 400, c.dim);
     if let Some(act) = open {
-        let tw = ui.p.measure(&t.title, 14.5, 600).max(ui.p.measure(artist, 12.5, 400));
+        let tw = ui.p.measure(&t.title, 14.5, 600).max(ui.p.measure(&artist, 12.5, 400));
         let hit = rect(top.x - 4.0, top.y, (tw + 8.0).min(top.w + 4.0), top.h);
         let s = ui.spot(hit, tr("Open"), 8.0, act);
         s.detail = t.title.clone();
@@ -185,7 +212,7 @@ fn media(ui: &mut Ui, r: Rect) {
         ui.p.fill(rect(bar.x, bar.y, (bar.w * v).max(4.0), 4.0), 2.0, tint);
         if t.can_seek {
             ui.p.circle(bar.x + bar.w * v, bar.cy(), 5.0, tint.mix(c.text, 0.3));
-            let s = ui.spot(line, tr("Position"), 0.0, Act::Slide(Slide::Seek));
+            let s = ui.spot(line, tr("Position"), 0.0, Act::Slide(Slide::Seek(t.key)));
             s.role = Role::Slider;
             s.glow = None;
             s.value = v;
@@ -194,8 +221,9 @@ fn media(ui: &mut Ui, r: Rect) {
         ui.text(&countdown(now as i64), keys.cut_left(w), 11.5, 400, c.dim);
         ui.right(&countdown(t.duration as i64), keys.cut_right(w), 11.5, 400, c.dim);
     }
-    use smooth_platform::media::Cmd;
-    transport_keys(ui, keys, t.playing, t.can_prev.then_some(Cmd::Prev), Some(Cmd::Toggle), t.can_next.then_some(Cmd::Next));
+    let cmd = |b| Cmd::Press(t.key, b);
+    let toggle = if t.playing { Button::Pause } else { Button::Play };
+    transport_keys(ui, keys, t.playing, t.can_prev.then(|| cmd(Button::Previous)), t.can_play_pause.then(|| cmd(toggle)), t.can_next.then(|| cmd(Button::Next)));
 }
 
 pub(super) fn transport_keys(

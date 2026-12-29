@@ -5,20 +5,15 @@ use smooth_core::color::Color;
 use smooth_core::i18n::tr;
 use smooth_core::{rect, Rect};
 
-/// How many previews a page of the carousel holds at rest.
-const VISIBLE: usize = 5;
-/// How far from the centre a preview can be and still show while the wheel turns.
-const REACH: f32 = 2.5;
 const PAD: f32 = 12.0;
 const FILTER_H: f32 = 40.0;
-const LABEL_GAP: f32 = 12.0;
-pub const LABEL_H: f32 = 30.0;
-const DOTS_H: f32 = 10.0;
+const LABEL_GAP: f32 = 20.0;
+pub const LABEL_H: f32 = 38.0;
 
 /// Width and height of the selected window's preview. Most normal and
 /// maximized windows measure 16:9 (the live sample ranged 1.59-1.87).
 fn cards(ctx: Ctx) -> (f32, f32) {
-    let w = (ctx.w * 0.20).min(ctx.h * 0.36).clamp(220.0, 560.0);
+    let w = (ctx.w * 0.225).min(ctx.h * 0.4).min(640.0);
     (w, w * 9.0 / 16.0)
 }
 
@@ -29,8 +24,8 @@ fn panel_size(n: usize, filter: bool, ctx: Ctx) -> (f32, f32) {
         return (420.0f32.min(ctx.w - 24.0), 130.0 + extra);
     }
     let (bw, bh) = cards(ctx);
-    let w = (bw * 2.96 + 2.0 * PAD).min(ctx.w - 24.0);
-    let h = extra + PAD + bh + LABEL_GAP + LABEL_H + DOTS_H + PAD;
+    let w = (bw * 3.54 + 2.0 * PAD).min(ctx.w - 24.0);
+    let h = extra + PAD + bh + LABEL_GAP + LABEL_H + PAD;
     (w, h)
 }
 
@@ -38,62 +33,20 @@ pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
     panel_size(st.switch.len(), !st.draft(Field::Filter).is_empty(), ctx)
 }
 
-/// The windows shown around the continuous wheel position `pos`, with their
-/// signed offset from the centre (-2..2 at rest, fractional while moving).
-fn around(n: usize, pos: f32, selected: usize, dir: f32) -> Vec<(usize, f32)> {
-    let mut out = vec![];
-    if n == 0 {
-        return out;
-    }
-    let span = n as f32;
-    let half = span / 2.0;
-    let moving = (pos - selected as f32).abs() > 1e-4;
-    for i in 0..n {
-        let raw = (i as f32 - pos).rem_euclid(span);
-        let off = if (raw - half).abs() < 1e-4 {
-            // On an even ring the opposite card is a tie. Keep it on the side
-            // it is travelling from; at rest put it on the side left behind.
-            if moving {
-                if pos < selected as f32 {
-                    half
-                } else {
-                    -half
-                }
-            } else if dir >= 0.0 {
-                -half
-            } else {
-                half
-            }
-        } else if raw < half {
-            raw
-        } else {
-            raw - span
-        };
-        if off.abs() <= REACH + 1e-4 {
-            out.push((i, off));
-        }
-    }
-    // Furthest first, closest last, so the central card and its picture lie on top.
-    out.sort_by(|a, b| b.1.abs().total_cmp(&a.1.abs()).then(a.1.total_cmp(&b.1)));
-    out
-}
-
-/// Place one preview around the selected card's centre, scaling smoothly as it
-/// travels out and back.
+/// Keep a gap between adjacent DWM pictures even midway through a turn.
 fn place(center: (f32, f32), bw: f32, bh: f32, off: f32) -> Rect {
     let a = off.abs();
     let (dx, scale) = if a <= 1.0 {
-        (0.82 * a, 1.0 + (0.60 - 1.0) * a)
+        (0.88 * a, 1.0 - 0.32 * a)
     } else if a <= 2.0 {
-        let t = a - 1.0;
-        (0.82 + (1.18 - 0.82) * t, 0.60 + (0.40 - 0.60) * t)
+        (0.88 + 0.61 * (a - 1.0), 0.68 - 0.22 * (a - 1.0))
     } else {
-        let t = (a - 2.0).min(1.0);
-        (1.18 + (1.30 - 1.18) * t, 0.40 + (0.32 - 0.40) * t)
+        let t = (a - 2.0) * 2.0;
+        (1.49 + 0.25 * t, 0.46 * (1.0 - t))
     };
     let (w, h) = (bw * scale, bh * scale);
-    let sign = if off < 0.0 { -1.0 } else { 1.0 };
-    rect(center.0 - w / 2.0 + dx * bw * sign, center.1 - h / 2.0, w, h)
+    let lift = (1.0 - scale) * bh * 0.12;
+    rect(center.0 - w / 2.0 + dx * bw * off.signum(), center.1 - h / 2.0 + lift, w, h)
 }
 
 pub fn draw(ui: &mut Ui) {
@@ -103,8 +56,8 @@ pub fn draw(ui: &mut Ui) {
     let filter = !st.draft(Field::Filter).is_empty();
     let mut top = PAD;
     if filter {
-        let mut f = rect(area.x + PAD, area.y + 2.0, area.w - 2.0 * PAD, 34.0);
-        ui.p.fill(f, 17.0, c.well);
+        let mut f = rect(area.x, area.y + 2.0, area.w, 34.0).center((area.w - 2.0 * PAD).min(420.0), 34.0);
+        ui.p.fill(f, 17.0, c.solid.alpha(0.92));
         f = f.inset(12.0, 0.0);
         ui.p.icon(g::SEARCH, f.cut_left(18.0), 13.0, c.dim);
         f.cut_left(6.0);
@@ -118,15 +71,26 @@ pub fn draw(ui: &mut Ui) {
     }
     let (bw, bh) = cards(ui.ctx);
     let center = (area.cx(), area.y + top + bh / 2.0);
-    let mut selected: Option<(usize, Rect, String, String)> = None;
-    for (i, off) in around(n, st.switch_pos, st.selected, st.switch_dir) {
-        let Some(hwnd) = st.switch.get(i).copied() else { continue };
+    for (i, off) in st.window_wheel.visible(n) {
+        let hwnd = st.switch[i];
         let Some(win) = st.wins.iter().find(|x| x.hwnd == hwnd) else { continue };
         let r = place(center, bw, bh, off);
+        if r.h < 4.0 {
+            continue;
+        }
         let id = st.owner.get(&hwnd).cloned().unwrap_or_default();
-        // No fill behind a live picture: only a lean, high-contrast border around
-        // it, entirely outside the picture so the thumbnail cannot cover it.
-        ui.p.stroke(r.inset(-1.5, -1.5), 10.5, 1.5, c.accent.alpha(if i == st.selected { 1.0 } else { 0.40 }));
+        let chosen = i == st.selected;
+        let focus = (1.0 - off.abs()).max(0.0);
+        // DWM paints above this layer, so the rim and the app badges sit outside its bounds.
+        for j in 1..=4 {
+            let depth = j as f32 * (1.0 + focus);
+            ui.p.fill(r.inset(-depth, -depth).offset(0.0, depth * 0.6), 9.0 + depth, Color::BLACK.alpha(0.055));
+        }
+        if chosen {
+            ui.p.stroke(r.inset(-4.0, -4.0), 13.0, 2.5, c.accent);
+        } else {
+            ui.p.stroke(r.inset(-1.0, -1.0), 10.0, 1.0, Color::WHITE.alpha(0.35));
+        }
         if win.minimized {
             // Show the app icon on a themed glass card. DWM's last picture of a
             // minimized window is requested too and covers this when available.
@@ -138,16 +102,33 @@ pub fn draw(ui: &mut Ui) {
         let s = ui.spot(r, &win.title, 12.0, Act::Window(hwnd));
         s.role = Role::Radio(i == st.selected);
         s.glow = None;
-        if i == st.selected {
-            selected = Some((i, r, id, win.title.clone()));
+        let badge = (off.abs().min(1.0) * 30.0).min(r.w * 0.35);
+        if badge >= 10.0 && !id.is_empty() {
+            let b = rect(r.cx() - badge / 2.0, r.bottom() + 8.0, badge, badge);
+            ui.p.fill(b, badge * 0.5, c.solid.alpha(0.88));
+            ui.p.stroke(b, badge * 0.5, 1.0, c.line);
+            ui.picture(&IconRef::App(id), b.inset(badge * 0.18, badge * 0.18));
         }
     }
-    let Some((i, r, id, title)) = selected else { return };
-    let name = if id.is_empty() { title } else { st.app_name(&id) };
-    let tw = ui.p.measure(&name, 13.0, 600).min(area.w * 0.36);
-    let icon = 16.0;
-    let pw = tw + 10.0 + icon + 6.0 + 12.0;
-    let pill = rect(r.cx() - pw / 2.0, r.bottom() + LABEL_GAP, pw, LABEL_H);
+
+    // Pin the caption below the whole strip. It stays legible even when key repeat
+    // moves the selected window several places ahead of the pictures.
+    let Some(hwnd) = st.switch.get(st.selected) else { return };
+    let Some(win) = st.wins.iter().find(|w| w.hwnd == *hwnd) else { return };
+    let id = st.owner.get(hwnd).cloned().unwrap_or_default();
+    let name = st.app_name(&id);
+    let title = if name.is_empty() || win.title.contains(&name) {
+        win.title.clone()
+    } else if win.title.is_empty() {
+        name
+    } else {
+        format!("{name}  ·  {}", win.title)
+    };
+    let count = format!("{} / {n}", st.selected + 1);
+    let counter = if n > 1 { ui.p.measure(&count, 12.0, 600).ceil() + 22.0 } else { 0.0 };
+    let icon = if id.is_empty() { 0.0 } else { 28.0 };
+    let pw = (ui.p.measure(&title, 13.0, 600).ceil() + icon + counter + 28.0).min(area.w - PAD * 2.0).min(540.0);
+    let pill = rect(center.0 - pw / 2.0, center.1 + bh / 2.0 + LABEL_GAP, pw, LABEL_H);
     // The live lens draws the frosted capsule under this content when it is running.
     st.switch_pill.set(Some(pill));
     let lens = st.lens_live.get();
@@ -165,18 +146,16 @@ pub fn draw(ui: &mut Ui) {
         ui.p.fill(pill, LABEL_H / 2.0, c.solid.alpha(if c.dark { 0.86 } else { 0.90 }));
         ui.p.stroke(pill, LABEL_H / 2.0, 1.0, c.line);
     }
-    ui.picture(&IconRef::App(id), rect(pill.x + 10.0, pill.cy() - icon / 2.0, icon, icon));
-    ui.text(&name, rect(pill.x + 10.0 + icon + 6.0, pill.y, pw - 10.0 - icon - 6.0 - 12.0, LABEL_H), 13.0, 600, c.text);
-    let pages = n.div_ceil(VISIBLE);
-    if pages > 1 {
-        let page = (i / VISIBLE).min(pages - 1);
-        let total = pages as f32 * 6.0 + (pages - 1) as f32 * 6.0;
-        let y = pill.bottom() + 8.0;
-        for p in 0..pages {
-            let x = pill.cx() - total / 2.0 + p as f32 * 12.0 + 3.0;
-            ui.p.circle(x, y + 3.0, 3.0, if p == page { c.accent } else { c.faint.alpha(0.45) });
-        }
+    let mut row = pill.inset(14.0, 0.0);
+    if icon > 0.0 {
+        ui.picture(&IconRef::App(id), row.cut_left(icon).center(20.0, 20.0).offset(-4.0, 0.0));
     }
+    if n > 1 {
+        let tail = row.cut_right(counter);
+        ui.p.fill(rect(tail.x + 10.0, tail.cy() - 7.0, 1.0, 14.0), 0.5, c.line);
+        ui.right(&count, tail, 12.0, 600, c.dim);
+    }
+    ui.text(&title, row, 13.0, 600, c.text);
 }
 
 #[cfg(test)]
@@ -184,25 +163,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn visible_windows_follow_the_selection_without_duplicates() {
-        assert_eq!(around(1, 0.0, 0, 0.0), [(0, 0.0)]);
-        // With two windows the one just left goes to the left when moving forward.
-        assert_eq!(around(2, 1.0, 1, 1.0), [(0, -1.0), (1, 0.0)]);
-        assert_eq!(around(2, 0.0, 0, -1.0), [(1, 1.0), (0, 0.0)]);
-        for n in 2..=30 {
-            for selected in 0..n {
-                let v = around(n, selected as f32, selected, 1.0);
-                assert_eq!(v.len(), n.min(VISIBLE), "{n} around {selected}");
-                let mut ids: Vec<usize> = v.iter().map(|x| x.0).collect();
-                ids.sort();
-                ids.dedup();
-                assert_eq!(ids.len(), v.len(), "{n} around {selected}");
-                assert_eq!(v.last().map(|x| x.1), Some(0.0), "selected comes last");
-            }
-            // Halfway between two windows both are near the middle and no card is lost.
-            let middle = around(n, 0.5, 1, 1.0);
-            assert!(middle.iter().any(|&(_, off)| (off + 0.5).abs() < 1e-4));
-            assert!(middle.iter().any(|&(_, off)| (off - 0.5).abs() < 1e-4));
+    fn neighbouring_live_pictures_never_obscure_each_other() {
+        for step in -250..=150 {
+            let d = step as f32 / 100.0;
+            let a = place((0.0, 0.0), 400.0, 225.0, d);
+            let b = place((0.0, 0.0), 400.0, 225.0, d + 1.0);
+            assert!(a.right() + 6.0 < b.x, "{d}");
         }
     }
 

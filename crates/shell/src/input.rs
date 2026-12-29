@@ -545,8 +545,8 @@ impl App {
                 let _ = self.to.light.send(smooth_platform::power::Cmd::Set(*m, v));
                 self.dirty |= topic::SOUND;
             }
-            Slide::Seek => {
-                if let Some(t) = &mut self.st.track {
+            Slide::Seek(key) => {
+                if let Some(t) = self.st.track.as_mut().filter(|t| t.key == *key) {
                     (t.position, t.at) = (t.duration * v as f64, Instant::now());
                     self.dirty |= topic::MEDIA;
                 }
@@ -557,8 +557,10 @@ impl App {
     }
     fn slide_end(&mut self, s: &Slide) {
         // A song is moved once, when the finger lifts.
-        if let (Slide::Seek, Some(t)) = (s, &self.st.track) {
-            let _ = self.to.media.send(smooth_platform::media::Cmd::Seek(t.position));
+        if let (Slide::Seek(key), Some(t)) = (s, &self.st.track) {
+            if t.key == *key {
+                let _ = self.to.media.send(smooth_platform::media::Cmd::Seek(*key, t.position));
+            }
         }
     }
 
@@ -609,6 +611,20 @@ impl App {
         let Some(n) = self.index(h) else { return };
         let (x, y) = self.screens[n].desktop_point(sx, sy);
         let Some((slot, _)) = self.screens[n].hit(&self.st, x, y) else { return };
+        let what = self.screens[n].surface(slot).map(|s| &s.what);
+        if matches!(what, Some(What::Switcher | What::Widget(Island::Wallpaper))) {
+            self.carousel_delta += delta;
+            let steps = self.carousel_delta / 120;
+            self.carousel_delta %= 120;
+            if steps != 0 {
+                if what == Some(&What::Switcher) {
+                    self.choose_switch(-steps as isize);
+                } else {
+                    self.browse_wallpaper(-steps as isize);
+                }
+            }
+            return;
+        }
         let bar = matches!(self.screens[n].surface(slot).map(|s| &s.what), Some(What::Island(Island::Pill | Island::Status)));
         if bar {
             // Fine wheels send many small steps.
@@ -798,6 +814,20 @@ impl App {
             return;
         }
         let menu = self.shown.menu.is_some();
+        if !menu && !self.st.wall_importing && !self.st.wallpapers.is_empty() && self.panel() == Some(&What::Widget(Island::Wallpaper)) {
+            match k {
+                VK_LEFT | VK_UP => return self.browse_wallpaper(-1),
+                VK_RIGHT | VK_DOWN => return self.browse_wallpaper(1),
+                VK_RETURN | VK_SPACE if self.focus.is_none() => {
+                    let i = self.st.wall_wheel.index(self.st.wallpapers.len());
+                    if let Some(path) = self.st.wallpapers.get(i) {
+                        self.act(Act::UseWallpaper(path.clone()), self.keyboard());
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         let searching = self.panel() == Some(&What::Start) && !self.st.draft(Field::Search).trim().is_empty();
         match k {
             VK_ESCAPE if menu => return self.close_menu(),
@@ -1078,7 +1108,7 @@ impl App {
                 self.volume_shown();
             }
             Key::Switch(back) => {
-                if self.st.switch.is_empty() {
+                if self.switch_all.is_empty() {
                     self.windows();
                     self.switch_all = self.st.wins.iter().map(|w| w.hwnd).collect();
                     self.st.switch = self.switch_all.clone();

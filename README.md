@@ -26,6 +26,21 @@ Hover over a player on the bar to play, pause or skip tracks from its window pre
 player offers to Windows when it can match the app to a single media session. Turn off *Settings → Home panel → Music*
 to hide these controls.
 
+When several players are open, use the arrows beside the player count in **Home** to switch between them.
+Play, pause, skip and seek act on the selected session. Two players in the same app can appear separately
+when the app shares both sessions with Windows.
+
+**Wallpaper** opens from a right click on the bar or a click on the wallpaper island. Browse with the arrow keys
+or mouse wheel. Press Enter to use the selection on this display, or Escape to leave the desktop as it was.
+Use the folder button to choose the folder shown in the carousel. It starts with `Pictures\Wallpapers` and
+lists only pictures and videos directly inside that folder. The **+** button imports a file from anywhere
+and applies the copy. Smooth keeps the original and adds a number to the copy if the name is taken.
+These controls are also in Settings under *Live wallpaper*. For pictures, the monitor button sets the
+Windows background on all displays. Smooth can host one wallpaper at a time. On the same display, the previous
+wallpaper stays up until the new image or first video frame is ready. A circular reveal expands down from
+the top centre, slowing through the middle and speeding up again near the bottom corners. Reduced motion
+skips the animation. The carousel keeps only the visible previews and the wallpaper island's thumbnail.
+
 **It answers to the touch.** Icons give way when pressed and hop when they open something, until its window is there. Buttons
 light up from the point of the click, islands rise to meet the pointer. There is a calm style without the bounces, and
 three speeds.
@@ -49,7 +64,8 @@ closer look and draw on it. If you do nothing, it goes away by itself, and is in
 of their own (`timer 10`, `yt lo-fi`, `gh rust`), and the web. A right click on an app pins it, runs it as administrator, shows where
 its file is, or uninstalls it.
 
-**Alt+Tab** shows live windows. Type to filter, press a number to jump, Delete to close.
+**Alt+Tab** brings the selected window forward while its neighbours stay in view. Hold Alt and use Tab,
+Shift+Tab or the mouse wheel to move through the previews. Type to filter, press a number to jump, Delete to close.
 
 **AI plan limits** of all your accounts are one small mark on the bar, a ring for each that empties as the plan is used,
 quiet until little is left. A click shows how much of every limit is left, when it starts over, and whether it will last at

@@ -185,6 +185,13 @@ impl Motion {
     pub fn follow(&self) -> Option<Spring> {
         self.spring(22.0, 0.82)
     }
+    /// Keep up with key repeat and coast smoothly into the selected preview.
+    pub fn carousel(&self) -> Option<Spring> {
+        self.spring(39.0, 0.92)
+    }
+    pub fn wallpaper(&self) -> Duration {
+        self.time(640.0)
+    }
     pub fn content_in(&self) -> Duration {
         self.time(150.0)
     }

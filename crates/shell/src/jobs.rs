@@ -65,8 +65,11 @@ pub enum Msg {
     Agents(Option<Vec<Agent>>),
     /// A small picture of the desktop, its colour, and blurred ones for glass, by screen.
     Wallpaper(Pixels, Option<Color>, Vec<(isize, Pixels)>),
-    Wallpapers(Vec<String>),
-    LivePicked(Option<String>, String),
+    Wallpapers(u64, String, std::io::Result<Vec<String>>),
+    WallpaperFolder(Result<Option<String>, String>),
+    WallpaperImported(std::io::Result<String>, String, smooth_core::config::LiveWallpaper),
+    WindowsWallpaper(smooth_core::config::LiveWallpaper, bool),
+    LivePicked(Result<Option<String>, String>, String),
     LiveVideo(u64, os::live_wallpaper::Event),
     ChosenIcon(String, String),
     /// Colour under the pointer while picking; `true` when it was clicked.
@@ -291,9 +294,20 @@ pub fn recent(link: &Link) {
     let link = link.clone();
     thread("recent", move || link.send(Msg::Recent(os::apps::recent(6))));
 }
-pub fn wallpapers(link: &Link) {
+pub fn wallpapers(link: &Link, request: u64, folder: String, active: String, point: (i32, i32)) {
     let link = link.clone();
-    thread("wallpapers", move || link.send(Msg::Wallpapers(os::wallpaper::choices(60))));
+    thread("wallpapers", move || {
+        let current = if active.is_empty() {
+            match os::wallpaper::current(point.0, point.1) {
+                os::wallpaper::Picture::File(path) => path,
+                _ => String::new(),
+            }
+        } else {
+            active
+        };
+        let files = os::wallpaper::choices(&folder);
+        link.send(Msg::Wallpapers(request, current, files));
+    });
 }
 
 static QUERY: AtomicU64 = AtomicU64::new(0);

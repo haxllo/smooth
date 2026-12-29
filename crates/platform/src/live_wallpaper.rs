@@ -1,5 +1,5 @@
 //! Native desktop wallpaper: hardware-accelerated video with Windows Media Foundation and static
-//! images composited with WIC/GDI.
+//! images and video layers sharing a DirectComposition target.
 //!
 //! ## Desktop integration & limitations
 //! To draw behind desktop icons without replacing Explorer or breaking icon interaction,
@@ -19,10 +19,10 @@
 //!
 //! Diagnostics are appended to `live_wallpaper.log` inside Smooth's data directory.
 // Video backend adapted from ahannan5293-create/smooth, upstream PR #512 (GPL-3.0-only).
-use crate::image::Pixels;
 use crate::Post;
-use smooth_core::wallpaper::{cover_source_pixels, cover_source_rect, file_url, is_image_path, is_video_path, media_error_label};
+use smooth_core::wallpaper::{cover_source_rect, file_url, is_image_path, is_video_path, media_error_label};
 use std::io::Write;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -31,8 +31,8 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::DirectComposition::*;
-use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Dxgi::Common::{DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::Media::MediaFoundation::*;
 use windows::Win32::System::Com::*;
@@ -43,12 +43,11 @@ const WM_LIVE_CMD: u32 = WM_APP + 17;
 const WM_LIVE_EVENT: u32 = WM_APP + 18;
 const WM_LIVE_RESIZE: u32 = WM_APP + 19;
 const HOST_CLASS: PCWSTR = w!("SmoothLiveWallpaper");
-const IMAGE_HOST_CLASS: PCWSTR = w!("SmoothImageWallpaper");
 const LOG_MAX_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone, Debug)]
 pub enum Cmd {
-    Load { path: String, muted: bool, paused: bool },
+    Load { path: String, muted: bool, paused: bool, transition: std::time::Duration },
     SetPaused(bool),
     SetMuted(bool),
     Resize,
@@ -61,6 +60,7 @@ pub enum Event {
     Playing,
     Paused,
     Error(String),
+    Rejected { path: String, previous: Option<String>, message: String },
     Stopped,
 }
 
@@ -96,32 +96,54 @@ pub fn log(msg: &str) {
 /// Handle to the live wallpaper playback thread. Dropping it stops playback cleanly.
 pub struct Controller {
     tx: Sender<Cmd>,
-    thread_id: u32,
+    thread_id: Arc<AtomicU32>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Controller {
     pub fn start(monitor: crate::util::Monitor, post: Post<Event>) -> Controller {
+        Self::start_after(None, monitor, post)
+    }
+
+    /// Serialize hosts without ever making the shell wait for Explorer or a decoder.
+    pub fn start_after(previous: Option<JoinHandle<()>>, monitor: crate::util::Monitor, post: Post<Event>) -> Controller {
         let (tx, rx) = channel::<Cmd>();
-        let (tid_tx, tid_rx) = channel::<u32>();
-        let thread = std::thread::Builder::new().name("live-wallpaper".into()).spawn(move || run_worker(rx, tid_tx, monitor, post)).ok();
-        let thread_id = tid_rx.recv().unwrap_or(0);
-        log(&format!("controller started (thread_id={thread_id})"));
+        let thread_id = Arc::new(AtomicU32::new(0));
+        let ready = thread_id.clone();
+        let notify = post.clone();
+        let thread = std::thread::Builder::new()
+            .name("live-wallpaper".into())
+            .spawn(move || {
+                if let Some(old) = previous {
+                    let _ = old.join();
+                }
+                run_worker(rx, ready, monitor, notify)
+            })
+            .map_err(|e| post(Event::Error(e.to_string())))
+            .ok();
         Controller { tx, thread_id, thread }
     }
 
     pub fn send(&self, cmd: Cmd) {
-        let _ = self.tx.send(cmd);
-        if self.thread_id != 0 {
+        if self.tx.send(cmd).is_err() {
+            return;
+        }
+        let id = self.thread_id.load(Ordering::SeqCst);
+        if id != 0 {
             unsafe {
-                let _ = PostThreadMessageW(self.thread_id, WM_LIVE_CMD, WPARAM(0), LPARAM(0));
+                let _ = PostThreadMessageW(id, WM_LIVE_CMD, WPARAM(0), LPARAM(0));
             }
         }
     }
 
-    pub fn stop(&mut self) {
+    pub fn retire(&mut self) -> Option<JoinHandle<()>> {
+        let thread = self.thread.take()?;
         self.send(Cmd::Stop);
-        if let Some(t) = self.thread.take() {
+        Some(thread)
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(t) = self.retire() {
             let _ = t.join();
         }
     }
@@ -212,6 +234,12 @@ fn find_desktop_layer() -> Option<DesktopLayer> {
                 return None;
             }
         };
+        // Explorer usually already has a wallpaper layer. Don't ask it to rebuild it.
+        if let Ok(icons) = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None) {
+            if FindWindowExW(Some(progman), None, w!("WorkerW"), None).is_ok() {
+                return Some(DesktopLayer { parent: progman, behind: Some(icons), mode: "progman-behind-defview" });
+            }
+        }
         let mut res = 0usize;
         let sent = SendMessageTimeoutW(progman, 0x052C, WPARAM(0xD), LPARAM(0x1), SMTO_NORMAL, 1000, Some(&mut res));
         let pr = win_rect(progman);
@@ -303,19 +331,18 @@ unsafe extern "system" fn host_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LR
     }
 }
 
-fn create_host_window_with(layer: &DesktopLayer, user: isize, monitor: &crate::util::Monitor, class: PCWSTR, proc: WNDPROC) -> Option<HWND> {
+fn create_host_window(layer: &DesktopLayer, worker_tid: u32, monitor: &crate::util::Monitor) -> Option<HWND> {
     unsafe {
         let hi = GetModuleHandleW(None).ok()?;
-        let wc =
-            WNDCLASSW { style: CS_HREDRAW | CS_VREDRAW, lpfnWndProc: proc, hInstance: hi.into(), lpszClassName: class, hbrBackground: HBRUSH(GetStockObject(BLACK_BRUSH).0), ..Default::default() };
+        let wc = WNDCLASSW { style: CS_HREDRAW | CS_VREDRAW, lpfnWndProc: Some(host_proc), hInstance: hi.into(), lpszClassName: HOST_CLASS, ..Default::default() };
         let _ = RegisterClassW(&wc);
 
         let (vx, vy, vw, vh) = (monitor.x, monitor.y, monitor.w, monitor.h);
         let mut origin = POINT { x: vx, y: vy };
         let _ = ScreenToClient(layer.parent, &mut origin);
         let h = match CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
-            class,
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            HOST_CLASS,
             w!(""),
             WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
             origin.x,
@@ -333,11 +360,9 @@ fn create_host_window_with(layer: &DesktopLayer, user: isize, monitor: &crate::u
                 return None;
             }
         };
-        SetWindowLongPtrW(h, GWLP_USERDATA, user);
+        SetWindowLongPtrW(h, GWLP_USERDATA, worker_tid as isize);
         let z = layer.behind.unwrap_or(HWND_BOTTOM);
-        let _ = SetWindowPos(h, Some(z), origin.x, origin.y, vw, vh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let _ = UpdateWindow(h);
+        let _ = SetWindowPos(h, Some(z), origin.x, origin.y, vw, vh, SWP_NOACTIVATE);
         let wr = win_rect(h);
         log(&format!(
             "host window created: hwnd=0x{:X} parent=0x{:X} ({}) z_after=0x{:X} rect=({},{},{},{}) client_origin=({},{}) size={}x{}",
@@ -347,93 +372,71 @@ fn create_host_window_with(layer: &DesktopLayer, user: isize, monitor: &crate::u
     }
 }
 
-fn create_host_window(layer: &DesktopLayer, worker_tid: u32, monitor: &crate::util::Monitor) -> Option<HWND> {
-    create_host_window_with(layer, worker_tid as isize, monitor, HOST_CLASS, Some(host_proc))
+/// One host for the life of this display. Only the two layers involved in a
+/// transition coexist. WIC pixels are dropped immediately after the upload.
+struct Frame {
+    path: String,
+    visual: IDCompositionVisual,
+    video: Option<Session>,
 }
 
-struct ImagePaint {
-    tid: u32,
-    pixels: Pixels,
+struct Canvas {
+    host: HWND,
+    layer: DesktopLayer,
+    monitor: crate::util::Monitor,
+    device: ID3D11Device,
+    dc: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    root: IDCompositionVisual,
+    current: Option<Frame>,
+    outgoing: Option<Frame>,
+    timer: usize,
 }
 
-unsafe extern "system" fn image_host_proc(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    unsafe {
-        match m {
-            WM_ERASEBKGND => LRESULT(1),
-            WM_PAINT => {
-                let mut ps = PAINTSTRUCT::default();
-                let dc = BeginPaint(h, &mut ps);
-                let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *const ImagePaint;
-                let mut painted = 0;
-                if !p.is_null() {
-                    let src = &(*p).pixels;
-                    let mut rc = RECT::default();
-                    let _ = GetClientRect(h, &mut rc);
-                    let (dw, dh) = ((rc.right - rc.left).max(1), (rc.bottom - rc.top).max(1));
-                    let (sx, sy, sw, sh) = cover_source_pixels(src.w, src.h, dw, dh);
-                    if sw > 0 && sh > 0 {
-                        let bmi = BITMAPINFO {
-                            bmiHeader: BITMAPINFOHEADER {
-                                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                                biWidth: src.w as i32,
-                                biHeight: -(src.h as i32),
-                                biPlanes: 1,
-                                biBitCount: 32,
-                                ..Default::default()
-                            },
-                            ..Default::default()
-                        };
-                        painted = StretchDIBits(dc, 0, 0, dw, dh, sx, sy, sw, sh, Some(src.bgra.as_ptr() as _), &bmi, DIB_RGB_COLORS, SRCCOPY);
-                    }
+/// From the top midpoint to both bottom corners, plus an antialiasing margin.
+fn curtain_radius(width: f32, height: f32) -> f32 {
+    (0.5 * width).hypot(height) + 2.0
+}
+
+/// Integrate a U-shaped speed curve. The edge travels at 1.9 times the
+/// average speed near the corners and 0.55 times at the centre.
+fn curtain_cubic(distance: f32, seconds: f32) -> (f32, f32, f32) {
+    let k = 1.0 / seconds;
+    (1.9 * distance * k, -2.7 * distance * k * k, 1.8 * distance * k * k * k)
+}
+
+impl Canvas {
+    fn new(monitor: crate::util::Monitor, tid: u32) -> Result<Self> {
+        unsafe {
+            let mut device = None;
+            for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+                if D3D11CreateDevice(None, driver, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, None).is_ok() {
+                    break;
                 }
-                log(&format!("image paint: ptr=0x{:X} dc=0x{:X} painted={painted}", p as usize, dc.0 as usize));
-                let _ = EndPaint(h, &ps);
-                LRESULT(0)
             }
-            WM_DISPLAYCHANGE => {
-                let p = GetWindowLongPtrW(h, GWLP_USERDATA) as *const ImagePaint;
-                if !p.is_null() {
-                    let tid = (*p).tid;
-                    if tid != 0 {
-                        let _ = PostThreadMessageW(tid, WM_LIVE_RESIZE, WPARAM(0), LPARAM(0));
-                    }
-                }
-                DefWindowProcW(h, m, w, l)
-            }
-            WM_NCDESTROY => {
-                SetWindowLongPtrW(h, GWLP_USERDATA, 0);
-                DefWindowProcW(h, m, w, l)
-            }
-            _ => DefWindowProcW(h, m, w, l),
+            let device = device.ok_or(Error::from(E_FAIL))?;
+            let dxgi: IDXGIDevice = device.cast()?;
+            let dc = DCompositionCreateDevice::<_, IDCompositionDevice>(&dxgi)?;
+            let root = dc.CreateVisual()?;
+            let layer = find_desktop_layer().ok_or(Error::from(E_FAIL))?;
+            let host = create_host_window(&layer, tid, &monitor).ok_or(Error::from(E_FAIL))?;
+            let target = dc
+                .CreateTargetForHwnd(host, true)
+                .and_then(|t| {
+                    t.SetRoot(&root)?;
+                    Ok(t)
+                })
+                .inspect_err(|_| {
+                    let _ = DestroyWindow(host);
+                })?;
+            Ok(Self { host, layer, monitor, device, dc, _target: target, root, current: None, outgoing: None, timer: 0 })
         }
     }
-}
 
-/// A still picture on the desktop, presented through DirectComposition.
-///
-/// Windows 11 draws the desktop wallpaper inside DWM's own composition, so a host window
-/// that paints itself with GDI sits under it: measured on 24H2, the window is in the right
-/// z-order and holds the picture, yet the wallpaper is what is seen. A composition
-/// swapchain on the same host window is composited the way the media engine composites
-/// the video.
-struct PicComp {
-    device: ID3D11Device,
-    context: ID3D11DeviceContext,
-    swapchain: IDXGISwapChain1,
-    dcomp: IDCompositionDevice,
-    target: IDCompositionTarget,
-    visual: IDCompositionVisual,
-    size: (u32, u32),
-}
-
-impl PicComp {
-    fn create(host: HWND, pixels: &Pixels, w: u32, h: u32) -> Result<Self> {
+    fn still(&self, path: String) -> Result<Frame> {
+        let (w, h) = (self.monitor.w.max(1) as u32, self.monitor.h.max(1) as u32);
+        let pixels = crate::image::desktop(&path, w, h)?;
         unsafe {
-            let mut device: Option<ID3D11Device> = None;
-            let mut context: Option<ID3D11DeviceContext> = None;
-            D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut device), None, Some(&mut context))?;
-            let device = device.ok_or_else(|| Error::from(E_FAIL))?;
-            let context = context.ok_or_else(|| Error::from(E_FAIL))?;
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: w,
@@ -448,160 +451,118 @@ impl PicComp {
                 AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
                 Flags: 0,
             };
-            let swapchain: IDXGISwapChain1 = factory.CreateSwapChainForComposition(&device, &desc, None)?;
-            let dxgi: IDXGIDevice = device.cast()?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target: IDCompositionTarget = dcomp.CreateTargetForHwnd(host, true)?;
-            let visual: IDCompositionVisual = dcomp.CreateVisual()?;
-            let comp = Self { device, context, swapchain, dcomp, target, visual, size: (w, h) };
-            comp.draw(pixels)?;
-            comp.visual.SetContent(&comp.swapchain)?;
-            comp.target.SetRoot(&comp.visual)?;
-            comp.dcomp.Commit()?;
-            Ok(comp)
+            let swapchain: IDXGISwapChain1 = factory.CreateSwapChainForComposition(&self.device, &desc, None)?;
+
+            let back: ID3D11Texture2D = swapchain.GetBuffer(0)?;
+            self.device.GetImmediateContext()?.UpdateSubresource(&back, 0, None, pixels.bgra.as_ptr().cast(), w * 4, 0);
+            swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
+            let visual = self.dc.CreateVisual()?;
+            visual.SetContent(&swapchain)?;
+            log(&format!("image wallpaper loaded: {w}x{h}"));
+            Ok(Frame { path, visual, video: None })
         }
     }
 
-    fn draw(&self, pixels: &Pixels) -> Result<()> {
+    fn movie(&self, mut video: Session) -> Result<Frame> {
+        let visual = unsafe { self.dc.CreateVisual()? };
+        let surface = video.surface.take().ok_or(Error::from(E_FAIL))?;
+        unsafe { visual.SetContent(&surface)? };
+        Ok(Frame { path: video.path.clone(), visual, video: Some(video) })
+    }
+
+    /// Expand a semicircle down from the top centre. Both images stay still
+    /// and opaque. Only the compositor moves the edge.
+    fn animate(&self, v: &IDCompositionVisual, seconds: f32) -> Result<()> {
         unsafe {
-            let (w, h) = self.size;
-            let frame = crate::wallpaper::crop(pixels, w, h);
-            let desc = D3D11_TEXTURE2D_DESC {
-                Width: w,
-                Height: h,
-                MipLevels: 1,
-                ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                Usage: D3D11_USAGE_DEFAULT,
-                BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
-                CPUAccessFlags: 0,
-                MiscFlags: 0,
+            let (w, h) = (self.monitor.w as f32, self.monitor.h as f32);
+            let sweep = |from: f32, to: f32| -> Result<IDCompositionAnimation> {
+                let a = self.dc.CreateAnimation()?;
+                let (linear, quadratic, cubic) = curtain_cubic(to - from, seconds);
+                a.AddCubic(0.0, from, linear, quadratic, cubic)?;
+                a.End(seconds as f64, to)?;
+                Ok(a)
             };
-            let data = D3D11_SUBRESOURCE_DATA { pSysMem: frame.bgra.as_ptr() as *const _, SysMemPitch: w * 4, SysMemSlicePitch: 0 };
-            let mut tex: Option<ID3D11Texture2D> = None;
-            self.device.CreateTexture2D(&desc, Some(&data), Some(&mut tex))?;
-            let tex = tex.ok_or_else(|| Error::from(E_FAIL))?;
-            let back: ID3D11Texture2D = self.swapchain.GetBuffer(0)?;
-            self.context.CopyResource(&back, &tex);
-            self.swapchain.Present(0, DXGI_PRESENT(0)).ok()?;
-            Ok(())
+            let cx = 0.5 * w;
+            let r = curtain_radius(w, h);
+            let clip = self.dc.CreateRectangleClip()?;
+            // Both lower corners meet on the centreline. Use pixels on both
+            // axes so a wide monitor doesn't stretch the circle into an oval.
+            clip.SetTop2(-r)?;
+            clip.SetLeft(&sweep(cx, cx - r)?)?;
+            clip.SetRight(&sweep(cx, cx + r)?)?;
+            clip.SetBottom(&sweep(0.0, r)?)?;
+            clip.SetBottomLeftRadiusX(&sweep(0.0, r)?)?;
+            clip.SetBottomLeftRadiusY(&sweep(0.0, r)?)?;
+            clip.SetBottomRightRadiusX(&sweep(0.0, r)?)?;
+            clip.SetBottomRightRadiusY(&sweep(0.0, r)?)?;
+            v.SetClip(&clip)
         }
     }
 
-    fn resize(&mut self, pixels: &Pixels, w: u32, h: u32) -> Result<()> {
+    fn present(&mut self, frame: Frame, duration: std::time::Duration) -> Result<()> {
         unsafe {
-            if self.size == (w, h) {
-                return Ok(());
+            let animate = self.current.is_some() && !duration.is_zero() && self.animate(&frame.visual, duration.as_secs_f32()).is_ok();
+            // Use the outgoing visual as the reference. With a null reference
+            // DirectComposition interprets "above" as the bottom of the stack.
+            self.root.AddVisual(&frame.visual, true, self.current.as_ref().map(|f| &f.visual))?;
+            if let Err(e) = self.dc.Commit() {
+                let _ = self.root.RemoveVisual(&frame.visual);
+                return Err(e);
             }
-            self.swapchain.ResizeBuffers(2, w, h, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SWAP_CHAIN_FLAG(0))?;
-            self.size = (w, h);
-            self.draw(pixels)
+            self.outgoing = self.current.replace(frame);
+            if self.outgoing.is_none() {
+                let _ = self.dc.WaitForCommitCompletion();
+                let _ = ShowWindow(self.host, SW_SHOWNOACTIVATE);
+            } else if animate {
+                // No per-frame wakeups. Allow a compositor frame before releasing the old surface.
+                self.timer = SetTimer(None, 0, duration.as_millis() as u32 + 40, None);
+                log(&format!("wallpaper curtain reveal: {} ms", duration.as_millis()));
+            }
+            if self.timer == 0 {
+                self.finish();
+            }
         }
+        Ok(())
     }
-}
 
-impl Drop for PicComp {
-    fn drop(&mut self) {
+    fn finish(&mut self) {
         unsafe {
-            let _ = self.visual.SetContent(None::<&IUnknown>);
-            let _ = self.target.SetRoot(None::<&IDCompositionVisual>);
-            let _ = self.dcomp.Commit();
-        }
-    }
-}
-
-struct ImageWall {
-    monitor: crate::util::Monitor,
-    layer: DesktopLayer,
-    host: HWND,
-    _paint: Box<ImagePaint>,
-    comp: Option<PicComp>,
-}
-
-impl ImageWall {
-    fn open(monitor: crate::util::Monitor, tid: u32, path: &str) -> Result<Self> {
-        log(&format!("ImageWall::open START: path={} monitor={}", path, monitor.name));
-        match find_desktop_layer() {
-            Some(layer) => {
-                log(&format!("ImageWall::open: desktop layer found mode={}", layer.mode));
-                let max = monitor.w.max(monitor.h).max(1) as u32 * 2;
-                log(&format!("ImageWall::open: will decode {}px long side max, monitor {}x{}", max, monitor.w, monitor.h));
-                match crate::image::load(path, max) {
-                    Ok(pixels) => {
-                        log(&format!("ImageWall::open: decoded OK {}x{} bgra_len={}", pixels.w, pixels.h, pixels.bgra.len()));
-                        let paint = Box::new(ImagePaint { tid, pixels });
-                        log(&format!("ImageWall::open: creating host window"));
-                        match create_host_window_with(&layer, &*paint as *const ImagePaint as isize, &monitor, IMAGE_HOST_CLASS, Some(image_host_proc)) {
-                            Some(host) => {
-                                log(&format!("ImageWall::open: host created hwnd=0x{:X}", host.0 as usize));
-                                let comp = match PicComp::create(host, &paint.pixels, monitor.w.max(1) as u32, monitor.h.max(1) as u32) {
-                                    Ok(c) => {
-                                        log("image wallpaper: presented with DirectComposition");
-                                        Some(c)
-                                    }
-                                    Err(e) => {
-                                        log(&format!("image wallpaper: DirectComposition failed ({}), painting with GDI instead", e.message()));
-                                        None
-                                    }
-                                };
-                                log(&format!("image wallpaper loaded: path={} size={}x{}", path, paint.pixels.w, paint.pixels.h));
-                                Ok(Self { monitor, layer, host, _paint: paint, comp })
-                            }
-                            None => {
-                                log(&format!("ImageWall::open FAIL: create_host_window_with returned null path={}", path));
-                                Err(Error::from_hresult(E_FAIL))
-                            }
-                        }
-                    }
-                    Err(_) => {
-                        log(&format!("ImageWall::open FAIL: image::load failed path={} wic_decode_error", path));
-                        Err(Error::from_hresult(E_FAIL))
-                    }
+            if self.timer != 0 {
+                let _ = KillTimer(None, self.timer);
+                self.timer = 0;
+            }
+            if let Some(old) = self.outgoing.take() {
+                if let Some(f) = &self.current {
+                    let _ = f.visual.SetClip(None::<&IDCompositionClip>);
                 }
-            }
-            None => {
-                log(&format!("ImageWall::open FAIL: find_desktop_layer returned None path={}", path));
-                Err(Error::from_hresult(E_FAIL))
+                let _ = self.root.RemoveVisual(&old.visual);
+                let _ = self.dc.Commit();
+                log("wallpaper transition complete");
             }
         }
     }
 
-    fn resize(&mut self) {
+    fn resize(&self) {
         let m = &self.monitor;
-        let (vx, vy, vw, vh) = (m.x, m.y, m.w, m.h);
         unsafe {
-            let mut origin = POINT { x: vx, y: vy };
+            let mut origin = POINT { x: m.x, y: m.y };
             let _ = ScreenToClient(self.layer.parent, &mut origin);
-            let z = self.layer.behind.unwrap_or(HWND_BOTTOM);
-            let _ = SetWindowPos(self.host, Some(z), origin.x, origin.y, vw, vh, SWP_NOACTIVATE);
-            match self.comp.as_mut() {
-                Some(c) => {
-                    if let Err(e) = c.resize(&self._paint.pixels, vw.max(1) as u32, vh.max(1) as u32) {
-                        log(&format!("image wallpaper resize failed: {}", e.message()));
-                    }
-                }
-                None => {
-                    let _ = InvalidateRect(Some(self.host), None, true);
-                    let _ = UpdateWindow(self.host);
-                }
-            }
+            let _ = SetWindowPos(self.host, Some(self.layer.behind.unwrap_or(HWND_BOTTOM)), origin.x, origin.y, m.w, m.h, SWP_NOACTIVATE);
         }
     }
 }
 
-impl Drop for ImageWall {
+impl Drop for Canvas {
     fn drop(&mut self) {
-        log("image wallpaper stopping: destroying host window");
-        self.comp = None;
+        self.finish();
+        self.current = None;
         unsafe {
             let _ = DestroyWindow(self.host);
-            let _ = InvalidateRect(Some(self.layer.parent), None, true);
         }
     }
 }
 
-fn create_media_engine(host: HWND, queue: EventQueue, thread_id: u32) -> Result<(IMFMediaEngine, Option<ID3D11Device>, bool)> {
+fn create_media_engine(queue: EventQueue, thread_id: u32) -> Result<(IMFMediaEngine, Option<ID3D11Device>, bool)> {
     unsafe {
         let factory: IMFMediaEngineClassFactory = CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER).inspect_err(|e| {
             log(&format!("CoCreateInstance(IMFMediaEngineClassFactory) failed: {} (0x{:08X})", e.message(), e.code().0 as u32));
@@ -610,7 +571,7 @@ fn create_media_engine(host: HWND, queue: EventQueue, thread_id: u32) -> Result<
         let notify: IMFMediaEngineNotify = EngineNotify { queue, thread_id }.into();
 
         // Attempt 1: Hardware-accelerated D3D11 decoding with multithread protection.
-        if let Some((engine, d3d)) = try_create_hw(&factory, host, &notify) {
+        if let Some((engine, d3d)) = try_create_hw(&factory, &notify) {
             log("IMFMediaEngine created with D3D11 hardware acceleration");
             return Ok((engine, Some(d3d), true));
         }
@@ -621,8 +582,6 @@ fn create_media_engine(host: HWND, queue: EventQueue, thread_id: u32) -> Result<
         MFCreateAttributes(&mut attrs, 4)?;
         let attrs = attrs.ok_or_else(|| Error::from_hresult(E_FAIL))?;
         attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
-        attrs.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, host.0 as u64)?;
-        attrs.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
         let engine = factory.CreateInstance(0, &attrs).inspect_err(|e| {
             log(&format!("software IMFMediaEngine CreateInstance failed: {} (0x{:08X})", e.message(), e.code().0 as u32));
         })?;
@@ -632,7 +591,7 @@ fn create_media_engine(host: HWND, queue: EventQueue, thread_id: u32) -> Result<
     }
 }
 
-unsafe fn try_create_hw(factory: &IMFMediaEngineClassFactory, host: HWND, notify: &IMFMediaEngineNotify) -> Option<(IMFMediaEngine, ID3D11Device)> {
+unsafe fn try_create_hw(factory: &IMFMediaEngineClassFactory, notify: &IMFMediaEngineNotify) -> Option<(IMFMediaEngine, ID3D11Device)> {
     let mut d3d_dev: Option<ID3D11Device> = None;
     let d3d_flags = D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT;
     if let Err(e) = D3D11CreateDevice(None, D3D_DRIVER_TYPE_HARDWARE, HMODULE::default(), d3d_flags, None, D3D11_SDK_VERSION, Some(&mut d3d_dev), None, None) {
@@ -663,8 +622,6 @@ unsafe fn try_create_hw(factory: &IMFMediaEngineClassFactory, host: HWND, notify
     MFCreateAttributes(&mut attrs, 4).ok()?;
     let attrs = attrs?;
     attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, notify).ok()?;
-    attrs.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, host.0 as u64).ok()?;
-    attrs.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32).ok()?;
     attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &mgr).ok()?;
 
     match factory.CreateInstance(0, &attrs) {
@@ -680,30 +637,31 @@ unsafe fn try_create_hw(factory: &IMFMediaEngineClassFactory, host: HWND, notify
 }
 
 struct Session {
-    monitor: crate::util::Monitor,
-    layer: DesktopLayer,
+    path: String,
     host: HWND,
+    queue: EventQueue,
     engine: IMFMediaEngine,
     _d3d: Option<ID3D11Device>,
-    hw_accel: bool,
+    surface: Option<IUnknown>,
     want_play: bool,
     ready: bool,
-    first_frame_logged: bool,
+    first_frame: bool,
 }
 
 impl Session {
-    fn open(queue: EventQueue, thread_id: u32, monitor: crate::util::Monitor) -> Result<Self> {
-        let layer = find_desktop_layer().ok_or_else(|| Error::from_hresult(E_FAIL))?;
-        let host = create_host_window(&layer, thread_id, &monitor).ok_or_else(|| Error::from_hresult(E_FAIL))?;
-        match create_media_engine(host, queue, thread_id) {
-            Ok((engine, d3d, hw_accel)) => Ok(Self { monitor, layer, host, engine, _d3d: d3d, hw_accel, want_play: false, ready: false, first_frame_logged: false }),
-            Err(e) => {
-                unsafe {
-                    let _ = DestroyWindow(host);
-                }
-                Err(e)
-            }
+    fn open(host: HWND, tid: u32, path: String, muted: bool, paused: bool) -> Result<Self> {
+        // Each engine owns its callback queue. When a new movie replaces one still
+        // opening, late callbacks from the old engine can't publish the new layer.
+        let queue = EventQueue::default();
+        let (engine, d3d, _) = create_media_engine(queue.clone(), tid)?;
+        let s = Self { host, path, queue, engine, _d3d: d3d, surface: None, want_play: !paused, ready: false, first_frame: false };
+        unsafe {
+            s.engine.SetMuted(muted)?;
+            s.engine.SetAutoPlay(!paused)?;
+            s.engine.SetSource(&BSTR::from(file_url(&s.path)))?;
+            s.engine.Load()?;
         }
+        Ok(s)
     }
 
     fn update_video_stream(&self) {
@@ -739,43 +697,6 @@ impl Session {
         }
     }
 
-    fn resize(&self) {
-        let m = &self.monitor;
-        let (vx, vy, vw, vh) = (m.x, m.y, m.w, m.h);
-        unsafe {
-            let mut origin = POINT { x: vx, y: vy };
-            let _ = ScreenToClient(self.layer.parent, &mut origin);
-            let z = self.layer.behind.unwrap_or(HWND_BOTTOM);
-            let _ = SetWindowPos(self.host, Some(z), origin.x, origin.y, vw, vh, SWP_NOACTIVATE);
-        }
-        self.update_video_stream();
-    }
-
-    fn load(&mut self, path: &str, muted: bool, paused: bool) -> Result<()> {
-        let url_str = file_url(path);
-        log(&format!("load: path={path} url={url_str} muted={muted} paused={paused} hw={}", self.hw_accel));
-        let url = BSTR::from(url_str);
-        self.want_play = !paused;
-        self.ready = false;
-        self.first_frame_logged = false;
-        unsafe {
-            let _ = self.engine.SetMuted(muted);
-            let _ = self.engine.SetLoop(true);
-            let _ = self.engine.SetAutoPlay(!paused);
-            self.engine.SetSource(&url).inspect_err(|e| {
-                log(&format!("SetSource failed: {} (0x{:08X})", e.message(), e.code().0 as u32));
-            })?;
-            self.engine.Load().inspect_err(|e| {
-                log(&format!("Load failed: {} (0x{:08X})", e.message(), e.code().0 as u32));
-            })?;
-            self.resize();
-            if paused {
-                let _ = self.engine.Pause();
-            }
-        }
-        Ok(())
-    }
-
     fn set_paused(&mut self, paused: bool) {
         self.want_play = !paused;
         unsafe {
@@ -789,235 +710,242 @@ impl Session {
         }
     }
 
-    fn handle_event(&mut self, ev: InternalEvent, post: &Post<Event>) {
-        match ev {
-            InternalEvent::LoadedMetadata => {
-                let (mut w, mut h) = (0u32, 0u32);
-                unsafe {
-                    let _ = self.engine.GetNativeVideoSize(Some(&mut w), Some(&mut h));
-                    let dur = self.engine.GetDuration();
-                    log(&format!("LoadedMetadata: {w}x{h} duration={dur:.2}s ready_state={}", self.engine.GetReadyState()));
+    fn events(&mut self, dc: &IDCompositionDevice, post: &Post<Event>) -> Result<()> {
+        let events = self.queue.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
+        for ev in events {
+            match ev {
+                InternalEvent::LoadedMetadata => unsafe {
+                    let ex: IMFMediaEngineEx = self.engine.cast()?;
+                    ex.EnableWindowlessSwapchainMode(true)?;
+                    self.update_video_stream();
+                    let handle = ex.GetVideoSwapchainHandle()?;
+                    let surface = dc.CreateSurfaceFromHandle(handle);
+                    let _ = CloseHandle(handle);
+                    self.surface = Some(surface?);
+                },
+                InternalEvent::CanPlay => {
+                    self.ready = true;
+                    self.set_paused(!self.want_play);
+                    post(Event::Ready);
                 }
-                self.update_video_stream();
-            }
-            InternalEvent::CanPlay => {
-                self.ready = true;
-                self.update_video_stream();
-                if self.want_play {
-                    unsafe {
-                        match self.engine.Play() {
-                            Ok(()) => log("CanPlay -> Play() succeeded"),
-                            Err(e) => log(&format!("CanPlay -> Play() failed: {} (0x{:08X})", e.message(), e.code().0 as u32)),
+                InternalEvent::FirstFrameReady => {
+                    self.first_frame = true;
+                    log("FirstFrameReady: video ready for composition");
+                }
+                InternalEvent::FormatChange => self.update_video_stream(),
+                InternalEvent::Playing => post(Event::Playing),
+                InternalEvent::Pause => post(Event::Paused),
+                InternalEvent::Ended => {
+                    if self.want_play {
+                        unsafe {
+                            let _ = self.engine.SetCurrentTime(0.0);
+                            let _ = self.engine.Play();
                         }
                     }
-                } else {
-                    unsafe {
-                        let _ = self.engine.Pause();
-                    }
                 }
-                post(Event::Ready);
-            }
-            InternalEvent::FirstFrameReady => {
-                self.ready = true;
-                self.update_video_stream();
-                if !self.first_frame_logged {
-                    self.first_frame_logged = true;
-                    unsafe {
-                        let _ = ShowWindow(self.host, SW_SHOWNOACTIVATE);
-                    }
-                    log("FirstFrameReady: first decoded video frame presented");
+                InternalEvent::Error(code, hr) => {
+                    log(&format!("MediaEngine error: {} (0x{hr:08X})", media_error_label(code)));
+                    return Err(E_FAIL.into());
                 }
-                post(if self.want_play { Event::Playing } else { Event::Paused });
-            }
-            InternalEvent::FormatChange => {
-                log("FormatChange -> UpdateVideoStream");
-                self.update_video_stream();
-            }
-            InternalEvent::Playing => {
-                let t = unsafe { self.engine.GetCurrentTime() };
-                log(&format!("Playing (t={t:.2}s)"));
-                post(Event::Playing);
-            }
-            InternalEvent::Pause => {
-                let t = unsafe { self.engine.GetCurrentTime() };
-                log(&format!("Paused (t={t:.2}s)"));
-                post(Event::Paused);
-            }
-            InternalEvent::Ended => {
-                log("Ended -> restarting loop");
-                if self.want_play {
-                    unsafe {
-                        let _ = self.engine.SetCurrentTime(0.0);
-                        let _ = self.engine.Play();
-                    }
-                }
-            }
-            InternalEvent::Error(code, hr) => {
-                let ext = unsafe { self.engine.GetError().ok().and_then(|e| e.GetExtendedErrorCode().err().map(|x| x.code().0)).unwrap_or(hr) };
-                let label = media_error_label(code);
-                log(&format!("MediaEngine ERROR: code={code} ({label}) hr=0x{:08X} ext=0x{:08X}", hr as u32, ext as u32));
-                post(Event::Error(format!("Could not play this video file ({label})")));
             }
         }
+        Ok(())
     }
 }
 
 impl Drop for Session {
     fn drop(&mut self) {
-        log("session stopping: shutting down IMFMediaEngine and destroying host window");
         unsafe {
-            let _ = self.engine.Pause();
             let _ = self.engine.Shutdown();
-            let _ = DestroyWindow(self.host);
-            let _ = InvalidateRect(Some(self.layer.parent), None, true);
         }
     }
 }
 
-fn run_worker(rx: std::sync::mpsc::Receiver<Cmd>, tid_tx: Sender<u32>, monitor: crate::util::Monitor, post: Post<Event>) {
-    unsafe {
-        // Force creation of the thread message queue before advertising our thread ID.
-        let mut msg = MSG::default();
-        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
-        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
-        let _ = tid_tx.send(tid);
-        let com_res = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let com_ok = com_res.is_ok();
-        let mf_res = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
-        let mf_ok = mf_res.is_ok();
-        log(&format!("worker init: tid={tid} com=0x{:08X} mf={}", com_res.0 as u32, mf_ok));
-        if let Err(ref e) = mf_res {
-            log(&format!("worker MFStartup failed: {} (0x{:08X})", e.message(), e.code().0 as u32));
-        }
-        let queue: EventQueue = Arc::new(Mutex::new(Vec::new()));
-        let mut session: Option<Session> = None;
-        let mut image: Option<ImageWall> = None;
-        let mut quit = false;
+struct Player {
+    canvas: Canvas,
+    tid: u32,
+    post: Post<Event>,
+    mf: bool,
+    pending: Option<Session>,
+    transition: std::time::Duration,
+    queued: Option<Cmd>,
+}
 
-        let handle_cmd = |cmd: Cmd, session: &mut Option<Session>, image: &mut Option<ImageWall>, quit: &mut bool| match cmd {
-            Cmd::Load { path, muted, paused } => {
-                if is_image_path(&path) {
-                    *session = None;
-                    *image = None;
-                    if !std::path::Path::new(&path).is_file() {
-                        log(&format!("image Cmd::Load rejected (missing): {path}"));
-                        post(Event::Error("Live wallpaper file is missing".into()));
-                        return;
-                    }
-                    match ImageWall::open(monitor.clone(), tid, &path) {
-                        Ok(w) => {
-                            *image = Some(w);
-                            post(if paused { Event::Paused } else { Event::Playing });
-                        }
-                        Err(e) => {
-                            log(&format!("ImageWall::open failed: {} (0x{:08X})", e.message(), e.code().0 as u32));
-                            post(Event::Error("Could not load this image file".into()));
-                        }
-                    }
-                    return;
-                }
-                *image = None;
-                if !is_video_path(&path) || !std::path::Path::new(&path).is_file() {
-                    log(&format!("Cmd::Load rejected (missing/unsupported): {path}"));
-                    post(Event::Error("Live wallpaper file is missing".into()));
-                    return;
-                }
-                if !mf_ok {
-                    post(Event::Error("Could not play this video file".into()));
-                    return;
-                }
-                if session.is_none() {
-                    match Session::open(queue.clone(), tid, monitor.clone()) {
-                        Ok(s) => *session = Some(s),
-                        Err(e) => {
-                            log(&format!("Session::open failed: {} (0x{:08X})", e.message(), e.code().0 as u32));
-                            post(Event::Error("Could not play this video file".into()));
-                            return;
-                        }
-                    }
-                }
-                match session.as_mut() {
-                    Some(s) => match s.load(&path, muted, paused) {
-                        Ok(()) => post(if paused { Event::Paused } else { Event::Playing }),
-                        Err(e) => {
-                            log(&format!("Session::load failed: {} (0x{:08X})", e.message(), e.code().0 as u32));
-                            post(Event::Error("Could not play this video file".into()));
-                        }
-                    },
-                    None => post(Event::Error("Could not play this video file".into())),
+impl Player {
+    fn reject(&self, path: String, e: Error) {
+        log(&format!("wallpaper load failed: {e}"));
+        let message = if !std::path::Path::new(&path).is_file() {
+            "Live wallpaper file is missing"
+        } else if is_image_path(&path) {
+            "Could not load this image file"
+        } else {
+            "Could not play this video file"
+        };
+        let previous = self.canvas.current.as_ref().map(|f| f.path.clone());
+        (self.post)(Event::Rejected { path, previous, message: message.into() });
+    }
+
+    fn load(&mut self, path: &str, muted: bool, paused: bool) -> Result<()> {
+        self.pending = None;
+        if is_image_path(path) {
+            let frame = self.canvas.still(path.to_owned())?;
+            self.canvas.present(frame, self.transition)?;
+            (self.post)(if paused { Event::Paused } else { Event::Playing });
+        } else {
+            if !is_video_path(path) || !std::path::Path::new(path).is_file() {
+                return Err(E_INVALIDARG.into());
+            }
+            if !self.mf {
+                unsafe { MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)? };
+                self.mf = true;
+            }
+            self.pending = Some(Session::open(self.canvas.host, self.tid, path.to_owned(), muted, paused)?);
+        }
+        Ok(())
+    }
+
+    fn events(&mut self) {
+        if let Some(s) = self.canvas.current.as_mut().and_then(|f| f.video.as_mut()) {
+            if let Err(e) = s.events(&self.canvas.dc, &self.post) {
+                log(&format!("playback error: {e}"));
+                if self.pending.is_none() {
+                    (self.post)(Event::Error("Could not play this video file".into()));
                 }
             }
-            Cmd::SetPaused(paused) => {
-                if let Some(s) = session.as_mut() {
-                    s.set_paused(paused);
-                    post(if paused { Event::Paused } else { Event::Playing });
-                } else if image.is_some() {
-                    post(if paused { Event::Paused } else { Event::Playing });
+        }
+        let Some(mut s) = self.pending.take() else { return };
+        if let Err(e) = s.events(&self.canvas.dc, &self.post) {
+            self.reject(s.path.clone(), e);
+        } else if s.first_frame && s.surface.is_some() {
+            let path = s.path.clone();
+            if let Err(e) = self.canvas.movie(s).and_then(|frame| self.canvas.present(frame, self.transition)) {
+                self.reject(path, e);
+            }
+        } else {
+            self.pending = Some(s);
+        }
+    }
+
+    fn start_queued(&mut self) {
+        if self.canvas.outgoing.is_some() {
+            return;
+        }
+        if let Some(Cmd::Load { path, muted, paused, transition }) = self.queued.take() {
+            self.transition = transition;
+            if let Err(e) = self.load(&path, muted, paused) {
+                self.reject(path, e);
+            }
+        }
+    }
+
+    fn command(&mut self, cmd: Cmd) {
+        let current = self.canvas.current.as_mut().and_then(|f| f.video.as_mut());
+        let videos = current.into_iter().chain(self.pending.iter_mut());
+        match cmd {
+            Cmd::Load { .. } => self.queued = Some(cmd),
+            Cmd::SetPaused(value) => {
+                if let Some(Cmd::Load { paused, .. }) = &mut self.queued {
+                    *paused = value;
+                }
+                for s in videos {
+                    s.set_paused(value);
                 }
             }
-            Cmd::SetMuted(muted) => {
-                if let Some(s) = session.as_ref() {
-                    let _ = s.engine.SetMuted(muted);
-                    log(&format!("SetMuted({muted})"));
+            Cmd::SetMuted(value) => {
+                if let Some(Cmd::Load { muted, .. }) = &mut self.queued {
+                    *muted = value;
+                }
+                for s in videos {
+                    unsafe {
+                        let _ = s.engine.SetMuted(value);
+                    }
                 }
             }
             Cmd::Resize => {
-                if let Some(s) = session.as_ref() {
-                    s.resize();
+                for s in videos {
+                    s.update_video_stream();
                 }
-                if let Some(w) = image.as_mut() {
-                    w.resize();
-                }
+                self.canvas.resize();
             }
-            Cmd::Stop => {
-                *session = None;
-                *image = None;
-                post(Event::Stopped);
-                *quit = true;
-            }
-        };
+            Cmd::Stop => unreachable!(),
+        }
+    }
+}
 
+fn run_worker(rx: std::sync::mpsc::Receiver<Cmd>, ready: Arc<AtomicU32>, monitor: crate::util::Monitor, post: Post<Event>) {
+    unsafe {
         let mut msg = MSG::default();
-        while !quit && GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            match msg.message {
-                WM_LIVE_CMD => {
-                    while let Ok(cmd) = rx.try_recv() {
-                        handle_cmd(cmd, &mut session, &mut image, &mut quit);
-                        if quit {
-                            break;
+        let _ = PeekMessageW(&mut msg, None, WM_USER, WM_USER, PM_NOREMOVE);
+        let tid = windows::Win32::System::Threading::GetCurrentThreadId();
+        ready.store(tid, Ordering::SeqCst);
+        // Commands queued before publication had no thread to wake up.
+        let _ = PostThreadMessageW(tid, WM_LIVE_CMD, WPARAM(0), LPARAM(0));
+        let com_ok = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+        match Canvas::new(monitor, tid) {
+            Ok(canvas) => {
+                let mut player = Player { canvas, tid, post: post.clone(), mf: false, pending: None, transition: std::time::Duration::ZERO, queued: None };
+                'messages: while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                    match msg.message {
+                        WM_LIVE_CMD => {
+                            while let Ok(cmd) = rx.try_recv() {
+                                if matches!(cmd, Cmd::Stop) {
+                                    break 'messages;
+                                }
+                                player.command(cmd);
+                            }
+                            player.start_queued();
+                        }
+                        WM_LIVE_EVENT => player.events(),
+                        WM_LIVE_RESIZE => player.command(Cmd::Resize),
+                        WM_TIMER if msg.hwnd.0.is_null() && msg.wParam.0 == player.canvas.timer => {
+                            player.canvas.finish();
+                            player.start_queued();
+                        }
+                        _ => {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
                         }
                     }
                 }
-                WM_LIVE_EVENT => {
-                    let events: Vec<InternalEvent> = queue.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default();
-                    for ev in events {
-                        if let Some(s) = session.as_mut() {
-                            s.handle_event(ev, &post);
-                        }
-                    }
+                let mf = player.mf;
+                drop(player);
+                if mf {
+                    let _ = MFShutdown();
                 }
-                WM_LIVE_RESIZE => {
-                    if let Some(s) = session.as_ref() {
-                        s.resize();
-                    }
-                    if let Some(w) = image.as_mut() {
-                        w.resize();
-                    }
-                }
-                _ => {
-                    let _ = TranslateMessage(&msg);
-                    DispatchMessageW(&msg);
-                }
+                post(Event::Stopped);
+            }
+            Err(e) => {
+                log(&format!("wallpaper host failed: {e}"));
+                post(Event::Error("Could not create the desktop wallpaper".into()));
             }
         }
-        drop(session);
-        drop(image);
-        if mf_ok {
-            let _ = MFShutdown();
-        }
+        ready.store(0, Ordering::SeqCst);
         if com_ok {
             CoUninitialize();
         }
         log("worker exited cleanly");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn curtain_covers_each_display_with_a_slow_middle_and_no_reversal() {
+        for (w, h) in [(1920.0, 1080.0), (1080.0, 1920.0), (5120.0, 1440.0)] {
+            let r = curtain_radius(w, h);
+            let radius = |t: f32| {
+                let (a, b, c) = curtain_cubic(r, 0.64);
+                let s = t * 0.64;
+                s * (a + s * (b + s * c))
+            };
+            assert_eq!(radius(0.0), 0.0);
+            assert!((radius(0.5) - r * 0.5).abs() < 0.001);
+            assert!(radius(1.0) > (w * 0.5).hypot(h));
+            let step = |i: i32| radius((i + 1) as f32 / 100.0) - radius(i as f32 / 100.0);
+            assert!((0..100).all(|i| step(i) > 0.0));
+            assert!(step(0) > 3.0 * step(50) && step(99) > 3.0 * step(50));
+        }
     }
 }

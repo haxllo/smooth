@@ -296,7 +296,7 @@ impl Overlay {
         self.point(sx - self.m.x, sy - self.m.y)
     }
 
-    fn lens_wanted(st: &State) -> bool {
+    pub(crate) fn lens_wanted(st: &State) -> bool {
         st.cfg.look.skin == Skin::Glass && st.cfg.look.glass == GlassMode::Live && st.look.transparency
     }
     pub fn has_lens(&self) -> bool {
@@ -577,6 +577,7 @@ impl Overlay {
             let s = views::size(st, &sh, cx.ctx, &p.what);
             match &p.what {
                 w if in_the_middle(w) => layout::middle(cx.ctx, s),
+                What::Widget(Island::Wallpaper) => layout::popover(st, cx.ctx, rect(cx.ctx.w * 0.5, 0.0, 0.0, 0.0), s),
                 What::Menu(_) => layout::at(st, cx.ctx, p.from.x, p.from.y, s),
                 // Magnified apps reach above the bar.
                 What::Tip(_) => layout::above(st, cx.ctx, p.from, s, if apps.is_some_and(|a| a.contains(p.from.cx(), p.from.cy())) { 19.0 } else { 9.0 }),
@@ -622,6 +623,7 @@ impl Overlay {
                     self.panels.Children()?.InsertAtTop(&s.glass.root)?;
                     let at = match &p.what {
                         What::Menu(_) => (p.from.x, p.from.y),
+                        What::Widget(Island::Wallpaper) => (r.cx(), if bottom { r.bottom() } else { r.y }),
                         _ if anchor == (0.5, 0.5) => (r.cx(), r.cy()),
                         _ => (p.from.cx(), if bottom { r.bottom() } else { r.y }),
                     };

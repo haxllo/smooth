@@ -162,9 +162,35 @@ pub fn own_shortcut<'a>(aumid: &str, shortcuts: &'a [Shortcut], apps: &[(&str, &
     (s.program.is_empty() && !s.file.is_empty() && !apps.iter().any(|a| a.0.eq_ignore_ascii_case(aumid))).then_some(&s.file)
 }
 
+/// Follow Windows until a player is explicitly chosen. Session keys, unlike app ids,
+/// distinguish multiple players in the same app and expire when a session closes.
+pub fn media_selection(keys: &[u64], picked: &mut Option<u64>, selected: Option<u64>, current: Option<u64>, step: isize) -> Option<u64> {
+    *picked = picked.filter(|k| keys.contains(k));
+    let automatic = current.filter(|k| keys.contains(k)).or_else(|| keys.first().copied());
+    if step != 0 && keys.len() > 1 {
+        let at = keys.iter().position(|k| Some(*k) == selected).unwrap_or(0);
+        *picked = Some(keys[(at as isize + step).rem_euclid(keys.len() as isize) as usize]);
+    }
+    picked.or(automatic)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn media_sessions_cycle_both_ways_and_survive_a_reorder() {
+        let mut picked = None;
+        let keys = [10, 11, 12];
+        let mut pick = |list: &[u64], selected, current, step| media_selection(list, &mut picked, selected, current, step);
+        assert_eq!(pick(&keys, None, Some(12), 0), Some(12));
+        assert_eq!(pick(&keys, Some(12), Some(12), 1), Some(10));
+        assert_eq!(pick(&keys, Some(10), Some(10), -1), Some(12));
+        assert_eq!(pick(&[12, 11, 10], Some(12), Some(11), 0), Some(12));
+        assert_eq!(pick(&[10, 11], Some(12), Some(11), 0), Some(11));
+        assert_eq!(pick(&keys, Some(11), None, 0), Some(10));
+        assert_eq!(pick(&[], Some(10), None, 1), None);
+    }
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| x.to_string()).collect()
     }

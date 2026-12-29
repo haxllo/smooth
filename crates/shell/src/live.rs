@@ -1,58 +1,85 @@
-//! Live desktop wallpaper: native Media Foundation video and WIC/GDI images.
+//! Stills and video share one desktop host at a time. Only shutdown waits for it.
 use crate::jobs::{Link, Msg};
 use smooth_core::config::LiveWallpaper;
-use smooth_core::wallpaper::{is_image_path, is_video_path};
 use smooth_platform::live_wallpaper::{Cmd, Controller, Event};
 use smooth_platform::util::Monitor;
-use std::path::Path;
 use std::sync::Arc;
+use std::thread::JoinHandle;
+
+struct Active {
+    monitor: Monitor,
+    path: String,
+    paused: bool,
+    controller: Controller,
+}
 
 #[derive(Default)]
 pub struct Live {
     generation: u64,
-    video: Option<(u64, Controller, bool)>,
+    active: Option<Active>,
+    retiring: Option<JoinHandle<()>>,
 }
 
 impl Live {
-    /// Stops any current wallpaper and applies the configured one to its selected display.
-    pub fn apply(&mut self, cfg: &LiveWallpaper, link: &Link, monitors: &[Monitor]) -> Result<(), String> {
-        self.stop();
+    pub fn monitor(&self) -> Option<isize> {
+        self.active.as_ref().map(|a| a.monitor.id)
+    }
+
+    pub fn apply(&mut self, cfg: &LiveWallpaper, link: &Link, monitors: &[Monitor], paused: bool, transition: std::time::Duration) -> Result<(), String> {
         if cfg.path.is_empty() {
+            self.stop();
             return Ok(());
         }
-        if !Path::new(&cfg.path).is_file() {
-            return Err(format!("Wallpaper file not found: {}", cfg.path));
+        let Some(monitor) = monitors.iter().find(|m| m.name == cfg.monitor).or_else(|| monitors.iter().find(|m| m.primary)).or_else(|| monitors.first()) else {
+            self.stop();
+            return Err("No display found".into());
+        };
+        let load = || Cmd::Load { path: cfg.path.clone(), muted: true, paused, transition };
+        if let Some(active) = self.active.as_mut().filter(|a| a.monitor == *monitor) {
+            if active.path == cfg.path {
+                self.pause(paused);
+            } else {
+                active.path.clone_from(&cfg.path);
+                active.paused = paused;
+                active.controller.send(load());
+            }
+            return Ok(());
         }
-        if !is_video_path(&cfg.path) && !is_image_path(&cfg.path) {
-            return Err("Unsupported wallpaper type; choose a video or image file".into());
-        }
-        let monitor = monitors.iter().find(|m| m.name == cfg.monitor).or_else(|| monitors.iter().find(|m| m.primary)).or_else(|| monitors.first()).cloned().ok_or("No display found")?;
+        self.stop();
         let generation = self.generation;
         let sender = link.clone();
-        let post: smooth_platform::Post<Event> = Arc::new(move |event| sender.send(Msg::LiveVideo(generation, event)));
-        let controller = Controller::start(monitor, post);
-        controller.send(Cmd::Load { path: cfg.path.clone(), muted: true, paused: cfg.paused });
-        self.video = Some((generation, controller, cfg.paused));
+        let post = Arc::new(move |event| sender.send(Msg::LiveVideo(generation, event)));
+        // The worker checks the file too. Even a metadata query here can stall on a sleeping drive.
+        let controller = Controller::start_after(self.retiring.take(), monitor.clone(), post);
+        controller.send(load());
+        self.active = Some(Active { monitor: monitor.clone(), path: cfg.path.clone(), paused, controller });
         Ok(())
     }
 
     pub fn pause(&mut self, paused: bool) {
-        if let Some((_, controller, was)) = self.video.as_mut() {
-            if *was != paused {
-                *was = paused;
-                controller.send(Cmd::SetPaused(paused));
-            }
+        if let Some(a) = self.active.as_mut().filter(|a| a.paused != paused) {
+            a.paused = paused;
+            a.controller.send(Cmd::SetPaused(paused));
         }
     }
 
-    pub fn video_event(&mut self, generation: u64, event: Event) -> Option<String> {
+    pub fn video_event(&mut self, generation: u64, event: Event) -> Option<(String, Option<String>)> {
         if generation != self.generation {
             return None;
         }
         match event {
+            Event::Rejected { path, previous, message } => {
+                let a = self.active.as_mut().filter(|a| a.path == path)?;
+                if let Some(ref p) = previous {
+                    a.path.clone_from(p);
+                } else {
+                    self.stop();
+                }
+                Some((message, previous))
+            }
             Event::Error(message) => {
-                self.video.take();
-                Some(message)
+                self.stop();
+                Some((message, None))
             }
             _ => None,
         }
@@ -60,13 +87,17 @@ impl Live {
 
     pub fn stop(&mut self) {
         self.generation = self.generation.wrapping_add(1);
-        self.video.take();
+        if let Some(mut a) = self.active.take() {
+            self.retiring = a.controller.retire();
+        }
     }
 }
 
 impl Drop for Live {
     fn drop(&mut self) {
-        self.generation = self.generation.wrapping_add(1);
-        self.video.take();
+        self.stop();
+        if let Some(t) = self.retiring.take() {
+            let _ = t.join();
+        }
     }
 }

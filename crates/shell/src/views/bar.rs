@@ -432,7 +432,9 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
             f.x = 5.0;
             f.add(74.0, |ui, r| {
                 let r = r.inset(0.0, 5.0);
-                match &st.wallpaper {
+                let cfg = &st.cfg.wallpaper;
+                let preview = st.wall_monitor.filter(|m| *m == ui.ctx.monitor).and_then(|_| st.icon(&format!("wall:{}", cfg.path)));
+                match preview.as_ref().or(st.wallpaper.as_ref()) {
                     Some(b) => ui.p.image(b, r, r.h / 2.0, 1.0),
                     None => ui.p.fill(r, r.h / 2.0, c.track),
                 }

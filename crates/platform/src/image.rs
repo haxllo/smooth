@@ -97,23 +97,8 @@ fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<
         let fmt_bggra: GUID = GUID_WICPixelFormat32bppBGRA;
         let mut bgra: Option<Vec<u8>> = None;
         for fmt in [&fmt_pbgra, &fmt_bggra] {
-            // Clone from original source each time so the scaler always sees the same input
-            let mut s = src.clone();
-            s.GetSize(&mut w, &mut h)?;
-            if w == 0 || h == 0 { continue; }
-            // Re-apply scaling from the ORIGINAL source so all iterations get consistent sizes
-            if max > 0 && w.max(h) > max {
-                let k = max as f64 / w.max(h) as f64;
-                let nw = ((w as f64 * k) as u32).max(1);
-                let nh = ((h as f64 * k) as u32).max(1);
-                let sc2 = f.CreateBitmapScaler()?;
-                sc2.Initialize(&s, nw, nh, WICBitmapInterpolationModeFant)?;
-                s = sc2.cast()?;
-                w = nw;
-                h = nh;
-            }
             let sc = f.CreateFormatConverter()?;
-            if sc.Initialize(&s, fmt, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).is_err() {
+            if sc.Initialize(&src, fmt, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).is_err() {
                 continue;
             }
             let mut pixels = vec![0u8; w as usize * h as usize * 4];
@@ -126,6 +111,28 @@ fn copy_out(f: &IWICImagingFactory, src: &IWICBitmapSource, max: u32) -> Result<
         Ok(Pixels { w, h, bgra })
     }
 }
+/// Clip and resample inside WIC so we only allocate the monitor-sized BGRA buffer.
+pub(crate) fn desktop(path: &str, width: u32, height: u32) -> Result<Pixels> {
+    unsafe {
+        let f = wic()?;
+        let decoder = f.CreateDecoderFromFilename(&HSTRING::from(path), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut w, mut h) = (0, 0);
+        frame.GetSize(&mut w, &mut h)?;
+        let (x, y, cw, ch) = smooth_core::wallpaper::cover_source_pixels(w, h, width as i32, height as i32);
+        let clip = f.CreateBitmapClipper()?;
+        clip.Initialize(&frame, &WICRect { X: x, Y: y, Width: cw, Height: ch })?;
+        let scaler = f.CreateBitmapScaler()?;
+        scaler.Initialize(&clip, width, height, WICBitmapInterpolationModeFant)?;
+        let mut pixels = copy_out(&f, &scaler.cast()?, 0)?;
+        // The desktop must stay opaque even for transparent PNGs during a crossfade.
+        for pixel in pixels.bgra.as_chunks_mut::<4>().0 {
+            pixel[3] = 255;
+        }
+        Ok(pixels)
+    }
+}
+
 /// Decode a picture file, scaled down so that its longer side is at most `max` (0: as it is).
 pub fn load(path: &str, max: u32) -> Result<Pixels> {
     unsafe {

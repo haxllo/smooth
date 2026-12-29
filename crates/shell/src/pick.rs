@@ -14,23 +14,51 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 /// Blocks, so call it on its own thread.
 pub fn file(owner: isize) -> Option<String> {
-    choose(owner, tr("Picture"), w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp"))
+    // The icon picker is called from an MTA worker.
+    unsafe { CoUninitialize() };
+    choose(owner, tr("Picture"), w!("*.png;*.ico;*.jpg;*.jpeg;*.webp;*.bmp")).ok().flatten()
 }
 
-pub fn wallpaper(owner: isize) -> Option<String> {
-    choose(owner, tr("Live wallpaper"), w!("*.mp4;*.m4v;*.wmv;*.mov;*.webm;*.mkv;*.avi;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff"))
+pub fn wallpaper(owner: isize) -> Result<Option<String>> {
+    choose(owner, tr("Import wallpaper"), w!("*.mp4;*.m4v;*.wmv;*.mov;*.webm;*.mkv;*.avi;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif;*.tif;*.tiff;*.jxl"))
 }
 
-fn choose(owner: isize, label: &str, filter: PCWSTR) -> Option<String> {
-    unsafe {
-        CoUninitialize();
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_ALL).ok()?;
+pub fn wallpaper_folder(owner: isize, configured: &str) -> Result<Option<String>> {
+    dialog(owner, |d| unsafe {
+        d.SetTitle(&HSTRING::from(tr("Wallpaper folder")))?;
+        d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+        let path = smooth_platform::wallpaper::folder(configured);
+        let item: Result<IShellItem> = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None);
+        if let Ok(folder) = item {
+            let _ = d.SetFolder(&folder);
+        }
+        Ok(())
+    })
+}
+
+fn choose(owner: isize, label: &str, filter: PCWSTR) -> Result<Option<String>> {
+    dialog(owner, |d| unsafe {
         let name = HSTRING::from(label);
-        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: filter }]).ok()?;
-        let owner = (owner != 0).then(|| smooth_platform::util::hwnd(owner));
-        d.Show(owner).ok()?;
-        d.GetResult().ok()?.GetDisplayName(SIGDN_FILESYSPATH).ok().map(smooth_platform::util::take)
+        d.SetTitle(&name)?;
+        d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(name.as_ptr()), pszSpec: filter }])
+    })
+}
+
+fn dialog(owner: isize, setup: impl FnOnce(&IFileOpenDialog) -> Result<()>) -> Result<Option<String>> {
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        let selected = (|| {
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            setup(&d)?;
+            let owner = (owner != 0).then(|| smooth_platform::util::hwnd(owner));
+            match d.Show(owner) {
+                Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => Ok(None),
+                Err(e) => Err(e),
+                Ok(()) => Ok(Some(smooth_platform::util::take(d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?))),
+            }
+        })();
+        CoUninitialize();
+        selected
     }
 }
 

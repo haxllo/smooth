@@ -243,7 +243,13 @@ fn rows(l: &mut List, p: Page) {
             accent(l);
             l.field(tr("Typeface"), tr("Name of an installed font; empty for the system one"), Field::Font, "Segoe UI");
             l.section(tr("Live wallpaper"));
-            l.button(tr("Desktop wallpaper"), tr("Choose a local video or image for this display"), tr("Choose"), Act::PickLiveWallpaper);
+            let folder = smooth_platform::wallpaper::folder(&cfg.wallpaper.folder);
+            if st.wall_importing {
+                l.note(tr("Importing wallpaper…"));
+            } else {
+                l.button(tr("Wallpaper folder"), &folder.to_string_lossy(), tr("Choose"), Act::PickWallpaperFolder);
+                l.button(tr("Import wallpaper"), tr("Choose a local video or image for this display"), tr("Choose"), Act::PickLiveWallpaper);
+            }
             if !cfg.wallpaper.path.is_empty() {
                 l.note(&format!("{} · {}", cfg.wallpaper.monitor, cfg.wallpaper.path));
                 if !smooth_core::wallpaper::is_image_path(&cfg.wallpaper.path) {

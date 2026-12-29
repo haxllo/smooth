@@ -45,6 +45,14 @@ pub fn run(args: &[String]) -> Result<()> {
             st.pal = crate::state::palette(&st.cfg.look, !has("light"), st.accent);
         }
         let name = args.first().map_or("bar", |s| s.as_str());
+        if let Some(path) = val("folder") {
+            st.cfg.wallpaper.folder = path.into();
+        }
+        if name == "widget-wallpaper" {
+            let files = os::wallpaper::choices(&st.cfg.wallpaper.folder);
+            st.wall_unavailable = files.is_err();
+            st.wallpapers = files.unwrap_or_default();
+        }
         if name == "layers" {
             let dir = std::path::PathBuf::from(args.get(1).map_or(".", |s| s.as_str()));
             let names: Vec<_> = args[2.min(args.len())..].iter().filter(|a| *a != "light" && smooth_core::i18n::find(a).is_none() && !a.contains('=')).collect();
@@ -308,6 +316,7 @@ fn layers(gfx: &Rc<Gfx>, demo: impl Fn() -> State, mut icons: std::collections::
             ("pill-timer", Some(v)) => st.timer = Some(Timer { total: 600, ends: Instant::now(), paused: None, focus: false }).map(|t| Timer { ends: t.ends + Duration::from_secs_f32(v), ..t }),
             ("switcher", Some(v)) => {
                 st.selected = v as usize;
+                st.window_wheel.snap(st.selected);
                 st.switch.truncate(6);
             }
             ("search", _) if !value.is_empty() => {
@@ -481,7 +490,9 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], scale: f32) -> Result<(u32, u
             }
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
-                glass(p, st, r, views::radius(x, r.h));
+                if x != &What::Switcher {
+                    glass(p, st, r, views::radius(x, r.h));
+                }
                 view(p, st, ctx, x, r);
             }
         }
@@ -562,6 +573,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     st.attention.insert(61);
     st.switch = st.wins.iter().map(|w| w.hwnd).collect();
     st.selected = 1;
+    st.window_wheel.snap(st.selected);
     let mut cover = vec![];
     for y in 0..96u32 {
         for x in 0..96u32 {
@@ -573,6 +585,7 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
     let tint = smooth_core::color::accent(&cover.rgba());
     st.cover = Some((cover.clone(), Bitmap::new(96, 96, cover.bgra.clone()), tint));
     st.track = Some(os::media::Track {
+        key: 1,
         app: "MSEdge".into(),
         title: "Northern Lights".into(),
         artist: "The Quiet Hours".into(),
@@ -584,6 +597,8 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         can_next: true,
         can_prev: true,
         can_seek: true,
+        can_play_pause: true,
+        source: 1,
         sources: 2,
     });
     let dev = |id: &str, name: &str, h| os::audio::Device { id: id.into(), name: name.into(), headphones: h };
@@ -677,7 +692,6 @@ fn demo(dark: bool, wall: Option<&str>, accent: Option<Color>) -> State {
         }
     }
     st.recent = vec![("notepad.exe".into(), r"C:\Windows\notepad.exe".into()), ("win.ini".into(), r"C:\Windows\win.ini".into())];
-    st.wallpapers = os::wallpaper::choices(12);
     st.towns = vec![];
     st
 }

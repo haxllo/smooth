@@ -75,7 +75,6 @@ struct Pic {
     view: (f32, f32),
     crop: (f32, f32),
     cover: bool,
-    radius: f32,
     id: isize,
     /// Only with rounded corners: outer clipped visual, inner scaled picture, clip.
     page: Option<(IDCompositionVisual2, IDCompositionVisual2, IDCompositionRectangleClip)>,
@@ -255,6 +254,8 @@ impl Thumbs {
         self.cover = cover;
     }
     fn apply(&mut self, list: &[(isize, Rect)], radius: f32, rounded: bool, cover: bool) {
+        // Most frames of a turn change only the transforms and clip bounds.
+        let reorder = !self.shown.iter().map(|p| p.source).eq(list.iter().map(|(id, _)| *id));
         let mut old = std::mem::take(&mut self.shown);
         for (source, at) in list {
             // Starting over makes it blink, so one that is only moved or resized follows its
@@ -271,6 +272,9 @@ impl Thumbs {
         }
         // Keep the DirectComposition order in step with the list: the last item
         // (the selected window) must be drawn above the ones behind it.
+        if !reorder {
+            return;
+        }
         if let Some(t) = &self.tree {
             unsafe {
                 for p in &self.shown {
@@ -377,7 +381,6 @@ impl Thumbs {
                                         view,
                                         crop,
                                         cover,
-                                        radius,
                                         id,
                                         page: Some((outer, inner, clip)),
                                     });
@@ -397,7 +400,7 @@ impl Thumbs {
             let sy = src_size.1 / (seen.bottom - seen.top) as f32;
             let origin = (seen.left as f32 * sx, seen.top as f32 * sy);
             let (k, q, view, crop) = fit(src_size, at, cover);
-            let p = Pic { source: src, at, fills: q, src: src_size, origin, k, view, crop, cover, radius, id: plain, page: None };
+            let p = Pic { source: src, at, fills: q, src: src_size, origin, k, view, crop, cover, id: plain, page: None };
             p.put();
             Some(p)
         }
@@ -406,6 +409,9 @@ impl Thumbs {
 
 impl Pic {
     fn moved(mut self, at: Rect) -> Pic {
+        if self.at == at {
+            return self;
+        }
         let (k, q, view, crop) = fit(self.src, at, self.cover);
         self.at = at;
         self.fills = q;
@@ -424,15 +430,6 @@ impl Pic {
                     let _ = clip.SetTop2(q.y);
                     let _ = clip.SetRight2(q.right());
                     let _ = clip.SetBottom2(q.bottom());
-                    let r = self.radius;
-                    let _ = clip.SetTopLeftRadiusX2(r);
-                    let _ = clip.SetTopLeftRadiusY2(r);
-                    let _ = clip.SetTopRightRadiusX2(r);
-                    let _ = clip.SetTopRightRadiusY2(r);
-                    let _ = clip.SetBottomLeftRadiusX2(r);
-                    let _ = clip.SetBottomLeftRadiusY2(r);
-                    let _ = clip.SetBottomRightRadiusX2(r);
-                    let _ = clip.SetBottomRightRadiusY2(r);
                     inner.SetTransform2(&Matrix3x2 { M11: self.k, M12: 0.0, M21: 0.0, M22: self.k, M31: q.x - self.crop.0 * self.k, M32: q.y - self.crop.1 * self.k })
                 }
                 None => {

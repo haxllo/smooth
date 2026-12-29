@@ -82,36 +82,134 @@ pub fn set(path: &str) -> bool {
     unsafe { desktop().and_then(|d| d.SetWallpaper(PCWSTR::null(), &HSTRING::from(path))).is_ok() }
 }
 
-/// Pictures to choose from: next to the current one, in Pictures\Wallpapers, and the ones that come with Windows.
-pub fn choices(max: usize) -> Vec<String> {
-    let mut dirs = vec![];
-    if let Picture::File(f) = current(0, 0) {
-        dirs.extend(std::path::Path::new(&f).parent().filter(|p| !p.ends_with("Themes")).map(|p| p.to_path_buf()));
+/// Resolve the default only when opening the picker or its settings. Honour redirected Pictures folders.
+pub fn folder(configured: &str) -> std::path::PathBuf {
+    use std::path::PathBuf;
+    if !configured.is_empty() {
+        return PathBuf::from(configured);
     }
-    if let Some(h) = std::env::var_os("USERPROFILE") {
-        dirs.push(std::path::Path::new(&h).join(r"Pictures\Wallpapers"));
+    static DEFAULT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+    DEFAULT
+        .get_or_init(|| {
+            let pictures = unsafe { SHGetKnownFolderPath(&FOLDERID_Pictures, KF_FLAG_DONT_VERIFY, None).ok().map(take) };
+            pictures
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Pictures")))
+                .unwrap_or_else(crate::util::data_dir)
+                .join("Wallpapers")
+        })
+        .clone()
+}
+
+fn supported(path: &str) -> bool {
+    smooth_core::wallpaper::is_image_path(path) || smooth_core::wallpaper::is_video_path(path)
+}
+
+/// A single level of the configured folder. Don't fall back to the active file's siblings.
+pub fn choices(configured: &str) -> std::io::Result<Vec<String>> {
+    let entries = match std::fs::read_dir(folder(configured)) {
+        Err(e) if configured.is_empty() && e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+        entries => entries?,
+    };
+    let mut files: Vec<_> = entries.flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_file())).filter_map(|f| f.path().into_os_string().into_string().ok()).filter(|p| supported(p)).collect();
+    files.sort_by_cached_key(|p| p.to_lowercase());
+    Ok(files)
+}
+
+/// Copy off the UI thread. Publish only completed files and never replace another wallpaper.
+pub fn import(configured: &str, source: &str) -> std::io::Result<String> {
+    use std::fs::{self, File};
+    use std::io::{self, ErrorKind};
+    use std::path::Path;
+    use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS};
+    use windows::Win32::Storage::FileSystem::MoveFileW;
+
+    let src = Path::new(source);
+    if !supported(source) || !src.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
     }
-    if let Some(w) = std::env::var_os("WINDIR") {
-        let web = std::path::Path::new(&w).join(r"Web\Wallpaper");
-        dirs.extend(std::fs::read_dir(web).into_iter().flatten().flatten().map(|d| d.path()));
+    let dir = folder(configured);
+    if configured.is_empty() {
+        fs::create_dir_all(&dir)?;
     }
-    let mut out: Vec<String> = vec![];
-    for d in dirs {
-        let mut v: Vec<_> = std::fs::read_dir(d)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|f| f.path())
-            .filter(|p| p.extension().is_some_and(|e| ["jpg", "jpeg", "png", "bmp", "webp", "jxl"].contains(&e.to_string_lossy().to_lowercase().as_str())))
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
-        v.sort();
-        for p in v {
-            if !out.contains(&p) {
-                out.push(p);
+    let name = src.file_name().ok_or(ErrorKind::InvalidInput)?;
+    let mut dest = dir.join(name);
+    if dest.is_file() && fs::canonicalize(src)? == fs::canonicalize(&dest)? {
+        return Ok(dest.to_string_lossy().into_owned());
+    }
+
+    // A large video may take a while to copy. A scan during that time ignores the staging file.
+    let mut input = File::open(src)?;
+    let mut seq = 0u32;
+    let (tmp, mut output) = loop {
+        let path = dir.join(format!(".smooth-{}-{seq}.part", std::process::id()));
+        match File::create_new(&path) {
+            Ok(f) => break (path, f),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => seq += 1,
+            Err(e) => return Err(e),
+        }
+    };
+    let publish = || -> io::Result<String> {
+        io::copy(&mut input, &mut output)?;
+        drop(output);
+        let stem = src.file_stem().ok_or(ErrorKind::InvalidInput)?.to_string_lossy();
+        let ext = src.extension().ok_or(ErrorKind::InvalidInput)?.to_string_lossy();
+        let from = HSTRING::from(tmp.as_os_str());
+        let mut suffix = 2;
+        loop {
+            // MoveFileW fails if the destination already exists, including concurrent imports.
+            match unsafe { MoveFileW(&from, &HSTRING::from(dest.as_os_str())) } {
+                Ok(()) => return Ok(dest.to_string_lossy().into_owned()),
+                Err(e) if e.code() == ERROR_FILE_EXISTS.to_hresult() || e.code() == ERROR_ALREADY_EXISTS.to_hresult() => {
+                    dest = dir.join(format!("{stem} ({suffix}).{ext}"));
+                    suffix += 1;
+                }
+                Err(e) => return Err(io::Error::other(e.message())),
             }
         }
+    };
+    let result = publish();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
-    out.truncate(max);
-    out
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn picker_is_scoped_and_import_is_non_destructive() {
+        let root = std::env::temp_dir().join(format!("smooth-walls-{}-{}", std::process::id(), crate::util::now()));
+        fs::create_dir(&root).unwrap();
+        let dir = root.join("Album");
+        let configured = dir.to_str().unwrap();
+        assert!(choices(configured).is_err());
+        fs::create_dir(&dir).unwrap();
+        fs::create_dir(dir.join("folder.jpg")).unwrap();
+        fs::write(dir.join("folder.jpg").join("nested.png"), b"hidden").unwrap();
+        fs::write(dir.join("notes.txt"), b"notes").unwrap();
+        fs::write(dir.join("still.mp4.part"), b"incomplete").unwrap();
+        let src = root.join("Sky.JPG");
+        fs::write(&src, b"original").unwrap();
+        assert!(choices(configured).unwrap().is_empty());
+        let image = import(configured, src.to_str().unwrap()).unwrap();
+        assert_eq!(image, dir.join("Sky.JPG").to_str().unwrap());
+        assert_eq!(import(configured, &image).unwrap(), image);
+        fs::write(&src, b"different").unwrap();
+        let another = import(configured, src.to_str().unwrap()).unwrap();
+        assert_eq!(another, dir.join("Sky (2).JPG").to_str().unwrap());
+        assert_eq!(fs::read(&image).unwrap(), b"original");
+        assert_eq!(fs::read(&another).unwrap(), fs::read(&src).unwrap());
+        let movie = root.join("雨.mP4");
+        fs::write(&movie, b"video").unwrap();
+        let video = import(configured, movie.to_str().unwrap()).unwrap();
+        assert_eq!(fs::read(&video).unwrap(), b"video");
+        assert!(import(configured, dir.join("notes.txt").to_str().unwrap()).is_err());
+        assert_eq!(choices(configured).unwrap(), [another, image, video]);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

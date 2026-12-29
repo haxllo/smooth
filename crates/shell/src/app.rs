@@ -33,6 +33,25 @@ use windows::core::Result;
 use windows::Win32::System::WinRT::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+/// Evict off-screen previews even when a decode is in flight. Only one request
+/// may be outstanding, and the next one comes from the centre of the current view.
+fn next_preview(icons: &mut HashMap<String, Option<Rc<Bitmap>>>, wheel: &crate::carousel::Wheel, files: &[String], active: Option<&str>, busy: bool) -> Option<String> {
+    let mut keys = Vec::with_capacity(6);
+    for (i, _) in wheel.visible(files.len()).into_iter().rev() {
+        keys.push(format!("wall:{}", files[i]));
+    }
+    if let Some(path) = active {
+        keys.push(format!("wall:{path}"));
+    }
+    icons.retain(|k, _| !k.starts_with("wall:") || keys.contains(k));
+    if busy {
+        return None;
+    }
+    let next = keys.into_iter().find(|k| !icons.contains_key(k))?;
+    icons.insert(next.clone(), None);
+    Some(next)
+}
+
 /// Things that happen at a time.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tick {
@@ -64,7 +83,7 @@ pub enum Tick {
     /// Icons of what is being started hop again.
     Hop,
     Switcher,
-    /// One step of the window-switcher carousel animation.
+    /// One step of the visible carousel.
     SwitchMove,
     Apps,
     Files,
@@ -82,6 +101,7 @@ pub enum Tick {
     Save,
     Restyle,
     Display,
+    Live,
     Trim,
     /// The second click of a double click on a tray icon did not come.
     TrayClick,
@@ -96,15 +116,6 @@ struct TrayMenu {
     pid: u32,
     input: isize,
     focus: MenuFocus,
-}
-
-/// Motion of the Alt+Tab carousel between two selected windows.
-#[derive(Clone, Copy)]
-struct SwitchAnim {
-    from: f32,
-    to: f32,
-    start: Instant,
-    len: Duration,
 }
 
 /// After this many failures the taskbar comes back while we keep trying.
@@ -235,9 +246,9 @@ pub struct App {
     /// Apps being started, how many windows each had before, and how many hops are left.
     starting: Vec<(String, usize, u32)>,
     pub switch_all: Vec<isize>,
-    /// Unwrapped target index of the window switcher, and its running motion.
-    switch_to: f32,
-    switch_anim: Option<SwitchAnim>,
+    wall_request: u64,
+    wall_decoding: bool,
+    pub carousel_delta: i32,
     // What was copied; see `clips`.
     pub pasting: Option<crate::clips::Pasting>,
     pub flight: Option<crate::clips::Flight>,
@@ -276,9 +287,9 @@ impl App {
         win::register()?;
         let host = win::host()?;
         let (link, rx) = Link::new(host);
-        let gfx = Gfx::new()?;
-        gfx.shared.set_family(&cfg.look.font);
         let mut st = State::new(cfg, look);
+        let gfx = Gfx::with_gpu_preference(Overlay::lens_wanted(&st) || !st.cfg.wallpaper.path.is_empty())?;
+        gfx.shared.set_family(&st.cfg.look.font);
         st.user = util::user_name();
         st.todos = store::load(&file("todos.json"));
         st.own = store::load(&file("events.json"));
@@ -346,8 +357,9 @@ impl App {
             tray_click: None,
             starting: vec![],
             switch_all: vec![],
-            switch_to: 0.0,
-            switch_anim: None,
+            wall_request: 0,
+            wall_decoding: false,
+            carousel_delta: 0,
             pasting: None,
             flight: None,
             shots: Default::default(),
@@ -390,7 +402,10 @@ impl App {
         if a.screens.iter().any(|s| s.has_lens()) {
             a.after(Tick::Glass, 8);
         }
-        a.live_wallpaper();
+        // Let the first frame reach the compositor and collect initial DPI/display notifications.
+        if !a.st.cfg.wallpaper.path.is_empty() {
+            a.after(Tick::Live, 0);
+        }
         Ok(a)
     }
 
@@ -503,10 +518,13 @@ impl App {
                 });
             }
         }
+        if dirty & (topic::WALL | topic::CAROUSEL | topic::VIEW) != 0 || wanted.iter().any(|key| key.starts_with("wall:")) {
+            self.wall_previews();
+        }
         if !wanted.is_empty() {
             self.thin_out();
         }
-        for k in wanted {
+        for k in wanted.into_iter().filter(|k| !k.starts_with("wall:")) {
             // Remember that it is on its way, or it would be asked for with every repaint.
             if self.st.icons.borrow_mut().insert(k.clone(), None).is_none() {
                 let window = self.st.tasks.iter().find(|t| t.id == k).and_then(|t| t.windows.first().copied());
@@ -516,6 +534,20 @@ impl App {
         self.check_focus();
         self.demand();
         crate::uia::publish(self);
+    }
+
+    /// Keep only the cards on screen and the bar's thumbnail. Re-evaluate after each
+    /// decode so rapid turns never queue an album's worth of obsolete PNGs.
+    fn wall_previews(&mut self) {
+        let st = &self.st;
+        let open = self.panel() == Some(&What::Widget(Island::Wallpaper));
+        let bar = st.wall_monitor.is_some() && st.cfg.bar.order.contains(&Island::Wallpaper);
+        let files = if open && !st.wall_importing { st.wallpapers.as_slice() } else { &[] };
+        let active = bar.then_some(st.cfg.wallpaper.path.as_str());
+        if let Some(key) = next_preview(&mut st.icons.borrow_mut(), &st.wall_wheel, files, active, self.wall_decoding) {
+            self.wall_decoding = true;
+            self.to.loader.load(key, None);
+        }
     }
 
     /// Start and stop whatever costs something, depending on what is on show.
@@ -749,6 +781,7 @@ impl App {
             Tick::Save => self.save(),
             Tick::Restyle => self.restyle(),
             Tick::Display => self.rebuild(),
+            Tick::Live => self.live_wallpaper(),
             Tick::Trim => {
                 if self.shown.panel.is_none() {
                     self.thin_out();
@@ -825,7 +858,9 @@ impl App {
                 self.after(Tick::Display, 400);
             }
             Ev::Display => {
-                self.live_wallpaper();
+                if !self.st.cfg.wallpaper.path.is_empty() {
+                    self.later(Tick::Live, 400);
+                }
                 self.after(Tick::Display, 400);
             }
             Ev::Resumed => {
@@ -850,7 +885,12 @@ impl App {
                 }
             }
             Ev::Explorer => {
-                self.live_wallpaper();
+                // Our parent was owned by the old Explorer, even if the monitor did not change.
+                if !self.st.cfg.wallpaper.path.is_empty() {
+                    self.live.stop();
+                    self.st.wall_monitor = None;
+                    self.later(Tick::Live, 400);
+                }
                 // A new taskbar knows nothing about the old one, nor about our strips.
                 if !self.run.trial {
                     taskbar::cover_again();
@@ -912,18 +952,31 @@ impl App {
     /// Start a fresh window-switcher carousel.
     pub fn reset_switch(&mut self) {
         self.cancel(Tick::SwitchMove);
-        self.switch_to = 0.0;
-        self.switch_anim = None;
-        self.st.switch_pos = 0.0;
-        self.st.switch_dir = 0.0;
+        self.carousel_delta = 0;
+        self.st.window_wheel.snap(0);
     }
 
     /// Put the carousel exactly on the current selection, without motion.
     pub fn snap_switch(&mut self) {
         self.cancel(Tick::SwitchMove);
-        self.switch_to = self.st.selected as f32;
-        self.switch_anim = None;
-        self.st.switch_pos = self.switch_to;
+        self.st.window_wheel.snap(self.st.selected);
+    }
+
+    /// Keep the chosen window when another one closes during Alt+Tab.
+    pub fn prune_switch(&mut self) {
+        if self.switch_all.is_empty() {
+            return;
+        }
+        let st = &mut self.st;
+        self.switch_all.retain(|h| st.wins.iter().any(|w| w.hwnd == *h));
+        let before = st.switch.len();
+        let selected = st.switch.get(st.selected).copied();
+        st.switch.retain(|h| self.switch_all.contains(h));
+        if st.switch.len() != before {
+            st.selected = selected.and_then(|h| st.switch.iter().position(|w| *w == h)).unwrap_or_else(|| st.selected.min(st.switch.len().saturating_sub(1)));
+            self.snap_switch();
+            self.dirty |= topic::VIEW;
+        }
     }
 
     /// Move the switcher wheel one window around, wrapping and easing there.
@@ -932,35 +985,34 @@ impl App {
         if n == 0 {
             return;
         }
-        let from = self.st.switch_pos;
-        let to = self.switch_to + by as f32;
-        self.switch_to = to;
-        self.st.switch_dir = if by == 0 { self.st.switch_dir } else { by.signum() as f32 };
-        self.st.selected = to.rem_euclid(n as f32).round() as usize;
-        if self.motion.reduced || by == 0 {
-            self.cancel(Tick::SwitchMove);
-            self.st.switch_pos = to;
-            self.switch_anim = None;
-        } else {
-            let dist = (to - from).abs().max(0.25);
-            let ms = (110.0 + 55.0 * dist).clamp(140.0, 230.0);
-            self.switch_anim = Some(SwitchAnim { from, to, start: Instant::now(), len: Duration::from_millis(ms as u64) });
-            self.after(Tick::SwitchMove, 0);
-        }
+        // Hover can select a side card without sliding another card under the pointer.
+        let wheel = &mut self.st.window_wheel;
+        let delta = wheel.distance(self.st.selected, n) + by;
+        wheel.turn(delta, n, self.motion, Instant::now());
+        self.st.selected = wheel.index(n);
+        self.switch_cursor = Some(self.pointer());
+        self.after(Tick::SwitchMove, 0);
         self.dirty |= topic::VIEW;
     }
 
+    pub fn browse_wallpaper(&mut self, by: isize) {
+        self.show_focus(None);
+        self.st.wall_wheel.turn(by, self.st.wallpapers.len(), self.motion, Instant::now());
+        self.after(Tick::SwitchMove, 0);
+        self.dirty |= topic::CAROUSEL;
+    }
+
     fn step_switch(&mut self) {
-        let Some(a) = self.switch_anim else { return };
-        let elapsed = Instant::now().saturating_duration_since(a.start).as_secs_f32();
-        let t = (elapsed / a.len.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - t).powi(3);
-        self.st.switch_pos = a.from + (a.to - a.from) * eased;
-        self.dirty |= topic::VIEW;
-        if t >= 1.0 {
-            self.st.switch_pos = a.to;
-            self.switch_anim = None;
+        let now = Instant::now();
+        let moving = if !self.switch_all.is_empty() {
+            self.st.window_wheel.advance(now)
+        } else if self.panel() == Some(&What::Widget(Island::Wallpaper)) {
+            self.st.wall_wheel.advance(now)
         } else {
+            return;
+        };
+        self.dirty |= topic::CAROUSEL;
+        if moving {
             self.after(Tick::SwitchMove, 8);
         }
     }
@@ -1215,6 +1267,14 @@ impl App {
             Msg::Dragged => self.drag_on(),
             Msg::Taken(yes) => self.taken(yes),
             Msg::Icon(k, p) => {
+                if k.starts_with("wall:") {
+                    self.wall_decoding = false;
+                    if let Some(entry) = st.icons.borrow_mut().get_mut(&k) {
+                        *entry = p.map(|p| Bitmap::new(p.w, p.h, p.bgra));
+                    }
+                    self.dirty |= topic::WALL;
+                    return;
+                }
                 // Whatever is still in use will be asked for again.
                 if st.icons.borrow().len() > 500 {
                     st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
@@ -1354,22 +1414,70 @@ impl App {
                 }
                 self.dirty |= topic::WALL;
             }
-            Msg::Wallpapers(v) => {
+            Msg::Wallpapers(request, current, files) => {
+                if request != self.wall_request || !matches!(&self.shown.panel, Some(p) if p.what == What::Widget(Island::Wallpaper)) {
+                    return;
+                }
+                st.wall_loading = false;
+                st.wall_unavailable = files.is_err();
+                let v = files.unwrap_or_default();
+                st.wall_wheel.snap(v.iter().position(|p| p.eq_ignore_ascii_case(&current)).unwrap_or(0));
+                st.wall_current = current;
                 st.wallpapers = v;
                 self.dirty |= topic::WALL;
             }
-            Msg::LivePicked(path, monitor) => {
+            Msg::WallpaperFolder(Err(e)) | Msg::LivePicked(Err(e), _) => {
+                self.choosing = false;
+                self.say(tr("Wallpaper"), &e);
+            }
+            Msg::WallpaperFolder(Ok(folder)) => {
+                self.choosing = false;
+                if let Some(folder) = folder {
+                    self.set(|c| c.wallpaper.folder = folder);
+                    self.refresh_wallpapers();
+                }
+            }
+            Msg::LivePicked(Ok(path), monitor) => {
                 self.choosing = false;
                 if let Some(path) = path {
-                    self.set(|c| {
-                        c.wallpaper.path = path;
-                        c.wallpaper.monitor = monitor;
-                        c.wallpaper.paused = false;
+                    let previous = st.cfg.wallpaper.clone();
+                    let link = self.link.clone();
+                    st.wall_importing = true;
+                    self.dirty |= topic::WALL | topic::VIEW;
+                    util::thread("import wallpaper", move || {
+                        let result = os::wallpaper::import(&previous.folder, &path);
+                        link.send(Msg::WallpaperImported(result, monitor, previous));
                     });
                 }
             }
+            Msg::WallpaperImported(result, monitor, previous) => {
+                st.wall_importing = false;
+                self.dirty |= topic::WALL | topic::VIEW;
+                match result {
+                    Ok(path) => {
+                        // A slow copy must not undo a newer desktop choice.
+                        if st.cfg.wallpaper == previous {
+                            self.use_wallpaper(path, monitor);
+                        }
+                        self.refresh_wallpapers();
+                    }
+                    Err(e) => self.say(tr("Import wallpaper"), &e.to_string()),
+                }
+            }
+            Msg::WindowsWallpaper(previous, applied) => {
+                if !applied {
+                    self.say(tr("Windows wallpaper"), tr("That did not work"));
+                } else if st.cfg.wallpaper == previous {
+                    self.set(|c| c.wallpaper.restore());
+                }
+            }
             Msg::LiveVideo(generation, event) => {
-                if let Some(e) = self.live.video_event(generation, event) {
+                if let Some((e, previous)) = self.live.video_event(generation, event) {
+                    st.wall_monitor = self.live.monitor();
+                    if let Some(path) = previous {
+                        self.set(|c| c.wallpaper.path = path);
+                    }
+                    self.dirty |= topic::WALL;
                     self.say(tr("Live wallpaper"), &e);
                 }
             }
@@ -1645,6 +1753,7 @@ impl App {
         }
         st.attention.retain(|h| owner.contains_key(h));
         (st.wins, st.owner, st.tasks) = (list, owner, tasks);
+        self.prune_switch();
         self.activated();
         // The last window of the app that is being looked at is gone, so there is nothing to look at.
         if matches!(self.panel(), Some(What::Windows(id)) if !self.st.owner.values().any(|o| o == id)) {
@@ -1657,13 +1766,36 @@ impl App {
         }
     }
 
-    /// Step aside on screens where something covers everything; respect the Start and switcher preferences in games.
+    fn refresh_wallpapers(&mut self) {
+        if self.panel() != Some(&What::Widget(Island::Wallpaper)) {
+            return;
+        }
+        self.cancel(Tick::SwitchMove);
+        self.carousel_delta = 0;
+        self.wall_request = self.wall_request.wrapping_add(1);
+        self.st.wallpapers.clear();
+        self.st.wall_wheel.snap(0);
+        self.st.wall_loading = true;
+        self.dirty |= topic::WALL;
+        if let Some(s) = self.screen(self.st.monitor) {
+            let point = (s.m.x + s.m.w / 2, s.m.y + s.m.h / 2);
+            let cfg = &self.st.cfg.wallpaper;
+            let active = if self.st.wall_monitor == Some(s.m.id) { cfg.path.clone() } else { String::new() };
+            jobs::wallpapers(&self.link, self.wall_request, cfg.folder.clone(), active, point);
+        }
+    }
+
     pub fn live_wallpaper(&mut self) {
-        let monitors = util::monitors();
-        if let Err(e) = self.live.apply(&self.st.cfg.wallpaper, &self.link, &monitors) {
+        self.cancel(Tick::Live);
+        if self.st.cfg.wallpaper.path.is_empty() {
+            self.live.stop();
+        } else if let Err(e) = self.live.apply(&self.st.cfg.wallpaper, &self.link, &util::monitors(), self.live_paused(), self.motion.wallpaper()) {
             self.say(tr("Live wallpaper"), &e);
         }
-        self.live.pause(self.live_paused());
+        if self.st.wall_monitor != self.live.monitor() {
+            self.st.wall_monitor = self.live.monitor();
+            self.dirty |= topic::WALL;
+        }
     }
 
     fn live_paused(&self) -> bool {
@@ -1671,6 +1803,7 @@ impl App {
         cfg.paused || !self.visible || self.screens.iter().any(|s| self.covered.contains(&s.m.id) && (cfg.monitor.is_empty() || s.m.name == cfg.monitor))
     }
 
+    /// Step aside on screens where something covers everything.
     pub fn look_around(&mut self) {
         let foreground = wins::foreground();
         // Start takes focus from the game. Keep checking the window it will return to.
@@ -1933,6 +2066,7 @@ impl App {
             }
             What::Clips => self.open_clips(),
             What::Home => {
+                let _ = self.to.media.send(media::Cmd::Sessions);
                 self.st.day = self.st.today();
                 self.st.now = util::local_now();
             }
@@ -1951,7 +2085,7 @@ impl App {
                 }
             }
             What::Update if self.st.update.release.is_none() => self.look_for_update(),
-            What::Widget(Island::Wallpaper) => jobs::wallpapers(&self.link),
+            What::Widget(Island::Wallpaper) => self.refresh_wallpapers(),
             What::Widget(Island::Ai) => self.after(Tick::Limits, 0),
             What::Widget(Island::ScreenTime) => {
                 self.st.screen_day = 0;
@@ -2348,6 +2482,7 @@ impl App {
         self.after(Tick::Save, 400);
         if was.wallpaper.path != now.wallpaper.path || was.wallpaper.monitor != now.wallpaper.monitor {
             self.live_wallpaper();
+            self.dirty |= topic::WALL;
         } else if was.wallpaper.paused != now.wallpaper.paused {
             self.live.pause(self.live_paused());
         }
@@ -2501,6 +2636,30 @@ fn active_levels(listening: bool, playing: bool, incoming: [f32; os::audio::BAND
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wallpaper_previews_follow_the_wheel_and_release_on_close() {
+        let mut icons = HashMap::from([("app".into(), None)]);
+        let mut wheel = crate::carousel::Wheel::default();
+        let files: Vec<_> = (0..62).map(|i| format!("{i}.png")).collect();
+        let bar = Some("current.mp4");
+        assert_eq!(next_preview(&mut icons, &wheel, &files, bar, false).as_deref(), Some("wall:0.png"));
+        wheel.snap(12);
+        assert!(next_preview(&mut icons, &wheel, &files, bar, true).is_none());
+        assert!(!icons.contains_key("wall:0.png"));
+        for i in 0..124 {
+            wheel.snap(i % files.len());
+            while next_preview(&mut icons, &wheel, &files, bar, false).is_some() {}
+            assert_eq!(icons.len(), 7); // Five cards, one bar thumbnail, one unrelated icon.
+            assert!(icons.contains_key(&format!("wall:{}", files[i % files.len()])));
+        }
+        assert!(next_preview(&mut icons, &wheel, &[], bar, false).is_none());
+        assert!(icons.contains_key("wall:current.mp4"));
+        assert_eq!(icons.len(), 2);
+        assert!(next_preview(&mut icons, &wheel, &[], None, false).is_none());
+        assert_eq!(icons.len(), 1);
+        assert!(icons.contains_key("app"));
+    }
 
     #[test]
     fn step_aside_survives_native_start_menu_until_focus_leaves() {

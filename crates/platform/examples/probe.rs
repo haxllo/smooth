@@ -63,6 +63,21 @@ fn main() {
                 let _tx = media::start(show("track"), show("players"));
                 wait(900);
             }
+            "media-cycle" => {
+                let tx = media::start(
+                    std::sync::Arc::new(|t| {
+                        if let Some(t) = t {
+                            println!("session {} ({}/{}), playing={}", t.key, t.source, t.sources, t.playing);
+                        }
+                    }),
+                    std::sync::Arc::new(|_| {}),
+                );
+                for step in [1, -1] {
+                    wait(800);
+                    let _ = tx.send(media::Cmd::Cycle(step));
+                }
+                wait(800);
+            }
             "net" => {
                 let tx = net::start(show("net"));
                 let _ = tx.send(net::Cmd::Scan);
@@ -136,7 +151,7 @@ fn main() {
                 let mut x = wallpaper::pixels(&p, 320, 180);
                 println!("accent {:?}", smooth_core::color::accent(&x.rgba()).map(|c| c.hex()));
                 x.blur(8);
-                println!("{} choices", wallpaper::choices(60).len());
+                println!("{} choices", wallpaper::choices("").unwrap_or_default().len());
             }
             "web" => println!("{:?}", web::get("https://api.open-meteo.com/v1/forecast?latitude=52&longitude=21&current=temperature_2m").map(|t| t.len())),
             "privacy" => {

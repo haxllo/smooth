@@ -3,7 +3,7 @@
 use std::path::Path;
 
 pub const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mkv", "webm", "mov", "wmv", "avi", "m4v"];
-pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "webp", "gif", "tif", "tiff"];
+pub const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "bmp", "webp", "gif", "tif", "tiff", "jxl"];
 
 /// Returns `true` if `path` has a supported local video file extension.
 pub fn is_video_path(path: &str) -> bool {

@@ -21,7 +21,8 @@ pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
         return image::load(p, crate::jobs::BIG).ok().or_else(|| apps::preview(p, 256));
     }
     if let Some(p) = key.strip_prefix("wall:") {
-        return image::load(p, 280).ok();
+        const SIDE: u32 = 384;
+        return apps::thumbnail(p, SIDE as i32).filter(|b| b.w.max(b.h) <= SIDE).or_else(|| if smooth_core::wallpaper::is_video_path(p) { None } else { image::load(p, SIDE).ok() });
     }
     if let Some(p) = key.strip_prefix(FACE) {
         return image::load(p, 128).ok();

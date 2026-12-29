@@ -1,6 +1,6 @@
-//! Puts a wallpaper file on the primary display for a few seconds, for manual checks.
+//! Cycle wallpaper files on the primary display, for manual transition checks.
 //!
-//! `cargo run -p smooth-platform --example wall_probe -- path\\to\\wall.png [seconds]`
+//! `cargo run --release -p smooth-platform --example wall_probe -- wall.png [seconds] [more files...]`
 use smooth_platform::live_wallpaper::{Cmd, Controller};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,7 +17,9 @@ fn main() {
     eprintln!("monitor {}x{}", m.w, m.h);
     let post: smooth_platform::Post<smooth_platform::live_wallpaper::Event> = Arc::new(|ev| eprintln!("event: {ev:?}"));
     let mut c = Controller::start(m, post);
-    c.send(Cmd::Load { path, muted: true, paused: false });
-    std::thread::sleep(Duration::from_secs(seconds));
+    for path in std::iter::once(path).chain(args) {
+        c.send(Cmd::Load { path, muted: true, paused: false, transition: Duration::from_millis(640) });
+        std::thread::sleep(Duration::from_secs(seconds));
+    }
     c.stop();
 }

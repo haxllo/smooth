@@ -26,6 +26,22 @@ pub struct At {
 }
 
 impl App {
+    pub fn use_wallpaper(&mut self, path: String, monitor: String) {
+        if self.panel() == Some(&What::Widget(smooth_core::config::Island::Wallpaper)) {
+            self.close(true);
+        }
+        if self.st.cfg.wallpaper.path == path && self.st.cfg.wallpaper.monitor == monitor {
+            // Retry a previously missing or undecodable file.
+            self.live_wallpaper();
+            return;
+        }
+        self.set(|c| {
+            c.wallpaper.path = path;
+            c.wallpaper.monitor = monitor;
+            c.wallpaper.paused = false;
+        });
+    }
+
     pub fn show_desktop(&mut self) {
         self.close(false);
         if !taskbar::toggle_desktop() {
@@ -133,10 +149,10 @@ impl App {
             Act::CloseWindow(h) => self.close_windows(&[h]),
 
             Act::Media(c) => {
-                if c == media::Cmd::Toggle {
+                if let media::Cmd::Press(key, b @ (media::Button::Play | media::Button::Pause)) = c {
                     // Do not wait for the player to answer.
-                    if let Some(t) = &mut self.st.track {
-                        (t.position, t.at, t.playing) = (t.now(), Instant::now(), !t.playing);
+                    if let Some(t) = self.st.track.as_mut().filter(|t| t.key == key) {
+                        (t.position, t.at, t.playing) = (t.now(), Instant::now(), b == media::Button::Play);
                         self.dirty |= topic::MEDIA;
                     }
                 }
@@ -334,23 +350,52 @@ impl App {
             }
             Act::TrayMenu(i) => self.tray_icon(i, at, tray::Click::Right),
 
-            Act::PickLiveWallpaper => {
+            Act::PickLiveWallpaper | Act::PickWallpaperFolder => {
+                if self.choosing || self.st.wall_importing {
+                    return;
+                }
                 if let Some(s) = self.screens.iter().find(|s| s.m.id == at.monitor) {
                     let monitor = s.m.name.clone();
                     let owner = s.input;
                     let link = self.link.clone();
+                    let folder = self.st.cfg.wallpaper.folder.clone();
+                    let pick_folder = matches!(a, Act::PickWallpaperFolder);
                     self.choosing = true;
-                    util::thread("choose wallpaper", move || {
-                        let path = crate::pick::wallpaper(owner);
-                        link.send(crate::jobs::Msg::LivePicked(path, monitor));
+                    // Shell dialogs need their own STA, including any in-process shell extensions.
+                    let thread = std::thread::Builder::new().name("choose wallpaper".into()).spawn(move || {
+                        let trace = std::env::var_os("SMOOTH_LIVE_LOG").is_some();
+                        if trace {
+                            smooth_platform::live_wallpaper::log("opening wallpaper dialog");
+                        }
+                        let picked = if pick_folder { crate::pick::wallpaper_folder(owner, &folder) } else { crate::pick::wallpaper(owner) }.map_err(|e| e.to_string());
+                        if trace {
+                            smooth_platform::live_wallpaper::log(&format!("wallpaper dialog: {:?}", picked.as_ref().map(Option::is_some)));
+                        }
+                        if pick_folder {
+                            link.send(jobs::Msg::WallpaperFolder(picked));
+                        } else {
+                            link.send(jobs::Msg::LivePicked(picked, monitor));
+                        }
                     });
+                    if let Err(e) = thread {
+                        self.choosing = false;
+                        self.say(tr("Wallpaper"), &e.to_string());
+                    }
                 }
             }
-            Act::StopLiveWallpaper => self.set(|c| c.wallpaper = Default::default()),
+            Act::StopLiveWallpaper => self.set(|c| c.wallpaper.restore()),
+            Act::BrowseWallpaper(by) => self.browse_wallpaper(by),
+            Act::UseWallpaper(path) => {
+                if let Some(s) = self.screen(at.monitor) {
+                    self.use_wallpaper(path, s.m.name.clone());
+                }
+            }
             Act::Wallpaper(p) => {
-                self.set(|c| c.wallpaper = Default::default());
+                self.close(true);
+                let previous = self.st.cfg.wallpaper.clone();
+                let link = self.link.clone();
                 util::thread("set wallpaper", move || {
-                    wallpaper::set(&p);
+                    link.send(jobs::Msg::WindowsWallpaper(previous, wallpaper::set(&p)));
                 });
             }
             Act::ScreenDay(d) => {
@@ -440,10 +485,7 @@ impl App {
             wins::close(*h);
         }
         self.st.wins.retain(|x| !list.contains(&x.hwnd));
-        self.st.switch.retain(|x| !list.contains(x));
-        self.switch_all.retain(|x| !list.contains(x));
-        self.st.selected = self.st.selected.min(self.st.switch.len().saturating_sub(1));
-        self.snap_switch();
+        self.prune_switch();
         self.dirty |= topic::ALL;
         self.after(Tick::Windows, 200);
     }
