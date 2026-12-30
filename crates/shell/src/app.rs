@@ -1274,7 +1274,7 @@ impl App {
 
     fn event(&mut self, e: Ev) {
         match e {
-            Ev::SwitchShortcut(key) => self.key(key),
+            Ev::ElevatedShortcut(key) => self.key(key),
             Ev::Active(h, on) => {
                 if !self.screens.iter().any(|s| s.input == h) {
                     return;
@@ -2517,7 +2517,7 @@ impl App {
         keys::THEIR_START.store(self.st.cfg.search.windows_start, Relaxed);
         let alt_tab = !self.run.trial && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
-        keys::elevated::configure(self.host, alt_tab && !self.run.hands_off && g.elevated_switcher);
+        keys::elevated::configure(self.host, !self.run.trial && !self.run.hands_off && g.elevated_switcher);
         keys::SAME_APP.store(alt_tab && self.st.cfg.switcher.same_app, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
         // The list of Windows does the job when ours has nothing to show.

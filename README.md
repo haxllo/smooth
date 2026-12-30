@@ -176,7 +176,8 @@ Replacing a part of the system is only acceptable if it can never leave you with
 - A second, tiny process waits for the first. When Smooth quits, crashes or is killed, even together with its process tree, that one
   puts the taskbar back. After a crash it also starts Smooth again, unless it had been running for less than a minute.
 - Smooth runs without administrator rights. It leaves system files alone and does not inject code into other programs.
-- If Windows still shows its own switcher over an administrator window, turn on **Settings → Shortcuts → Alt+Tab over administrator windows**.
+- If Windows Start flashes or the Windows switcher appears over an administrator window, turn on
+  **Settings → Shortcuts → Win and Alt+Tab over administrator windows**. The helper follows your separate Start and switcher preferences.
   Windows asks for approval when you turn it on and each time Smooth starts. Only the shortcut helper runs as administrator.
   It quits when you turn the option off or exit Smooth. If you decline, Smooth keeps its usual shortcuts.
 - If all else fails: `smooth --restore`.

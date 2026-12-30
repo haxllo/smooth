@@ -59,9 +59,14 @@ pub(super) fn after_key(v: VIRTUAL_KEY, down: bool, verdict: &Verdict) {
 }
 
 fn wanted(key: VIRTUAL_KEY, win: bool, their_start: bool, alt_tab: bool) -> bool {
+    // The helper can see the complete press. Grabbing the modifier here would
+    // steal focus mid-chord and race its Win release or Alt+Tab handling.
+    if elevated::running() {
+        return false;
+    }
     match key {
         VK_LWIN | VK_RWIN => win && !their_start,
-        VK_MENU => alt_tab && !elevated::running(),
+        VK_MENU => alt_tab,
         _ => false,
     }
 }
@@ -90,7 +95,7 @@ impl Shortcuts {
             return;
         }
         let id = wins::pid(front);
-        let eligible = id != 0 && id != std::process::id() && wins::token_elevated(id) == Some(true) && !wins::elevated(std::process::id()) && !wins::front_is_locked();
+        let eligible = !elevated::running() && id != 0 && id != std::process::id() && wins::token_elevated(id) == Some(true) && !wins::elevated(std::process::id()) && !wins::front_is_locked();
         if eligible && self.window.is_invalid() {
             unsafe {
                 let Ok(h) = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP, -32000, -32000, 1, 1, None, None, None, None) else { return };

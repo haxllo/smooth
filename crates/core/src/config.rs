@@ -438,7 +438,7 @@ pub struct General {
     pub replace_taskbar: bool,
     pub win_key: bool,
     pub alt_tab: bool,
-    /// Ask Windows for permission to switch from administrator windows.
+    /// Request the shortcut helper for Win and Alt+Tab over administrator windows.
     pub elevated_switcher: bool,
     pub media_keys: bool,
     /// Win+V opens our list of copied things.

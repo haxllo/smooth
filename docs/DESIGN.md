@@ -166,14 +166,18 @@ hotkeys according to the user's Start and switcher settings (`platform/keys/hotk
 down, so the same state machine can handle its release or Tab. The original window stays first in the switcher and gets focus back for other
 shortcuts. A timer returns focus if a release is missed. Registration ends when an ordinary window comes forward.
 
-For apps that still get the Windows switcher, `general.elevated_switcher` opts into a separate Alt+Tab helper
+For apps that still get Windows Start or the Windows switcher, `general.elevated_switcher` opts into a separate shortcut helper
 (`platform/keys/elevated.rs`). It is off by default. Windows asks for approval on enable and at startup. Declining leaves the
 registered hotkeys in place. The helper checks the host window, process and executable before installing its hook. Once the helper
-signals it is ready, Smooth stops registering Alt. Win handling stays in the main process.
+signals it is ready, Smooth stops registering both modifiers. A window property tells the helper which shortcuts Smooth handles.
 
-The helper starts a switch only over an elevated foreground window. It sends the host fixed commands to step forward or back,
-finish or cancel. The normal shell still draws the carousel and activates the selected window. The helper exits when the host
-disappears or clears the session property, including when Alt+Tab is turned off.
+The helper only starts a shortcut over an elevated foreground window. For Win it leaves focus in place and passes both key events
+to Windows. On a standalone release it uses the same unassigned key as the ordinary hook to suppress Windows Start, then asks
+Smooth to toggle its menu. Any other press cancels the tap, so combinations such as Win+E reach Windows normally.
+
+For Alt+Tab the helper sends fixed commands to step forward or back, finish or cancel. The normal shell still draws the carousel
+and activates the selected window. The helper exits when the host disappears or clears the session property, including when
+both shortcuts are turned off.
 
 If registration or focus fails, or a game keeps its keys, Windows may still open Start. When that happens and the key is ours, Smooth closes it
 with the command its button has, then opens its own (`shell/start.rs`). If ours was open already, the key was meant to close it, and it stays closed.
