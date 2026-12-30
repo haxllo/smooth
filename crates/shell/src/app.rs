@@ -302,6 +302,7 @@ pub struct App {
     /// What the network thread keeps an eye on.
     watched: net::Watch,
     timers: Vec<(Tick, Instant)>,
+    glass_frames: Option<std::sync::mpsc::SyncSender<()>>,
     /// What to show if no other song follows.
     next_track: Option<media::Track>,
     pub unsaved: Unsaved,
@@ -520,6 +521,7 @@ impl App {
             microphones: false,
             watched: Default::default(),
             timers: vec![],
+            glass_frames: None,
             next_track: None,
             unsaved: Unsaved::default(),
             writer,
@@ -1061,15 +1063,25 @@ impl App {
                 let now = Instant::now();
                 let mut any = false;
                 let mut changed = false;
+                let mut moving = false;
                 for s in &mut self.screens {
-                    changed |= s.glass_tick(&self.st, now);
+                    let (ink, motion) = s.glass_tick(&self.st, now);
+                    changed |= ink;
+                    moving |= motion;
                     any |= s.has_lens();
                 }
                 if changed {
                     self.dirty |= topic::ALL;
                 }
-                if any {
+                if moving {
+                    let frames = self.glass_frames.get_or_insert_with(|| jobs::glass_frames(&self.link));
+                    let _ = frames.try_send(());
+                    // A fallback for a sleeping display or a lost compositor.
+                    self.after(Tick::Glass, 25);
+                } else if any {
                     self.after(Tick::Glass, 8);
+                } else {
+                    self.glass_frames = None;
                 }
             }
             Tick::Look => {
@@ -1262,11 +1274,16 @@ impl App {
 
     fn event(&mut self, e: Ev) {
         match e {
+            Ev::SwitchShortcut(key) => self.key(key),
             Ev::Active(h, on) => {
                 if !self.screens.iter().any(|s| s.input == h) {
                     return;
                 }
                 self.active = on;
+                if on {
+                    // The foreground observer ignores our own windows.
+                    keys::foreground_changed();
+                }
                 if self.tray_menu.is_some() {
                     self.tray_foreground(false);
                     return;
@@ -1739,6 +1756,7 @@ impl App {
         let st = &mut self.st;
         match m {
             Msg::Key(k) => self.key(k),
+            Msg::GlassFrame => self.after(Tick::Glass, 0),
             Msg::Players(players) => {
                 st.players = players;
                 self.dirty |= topic::PLAYERS;
@@ -2499,6 +2517,7 @@ impl App {
         keys::THEIR_START.store(self.st.cfg.search.windows_start, Relaxed);
         let alt_tab = !self.run.trial && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
+        keys::elevated::configure(self.host, alt_tab && !self.run.hands_off && g.elevated_switcher);
         keys::SAME_APP.store(alt_tab && self.st.cfg.switcher.same_app, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
         // The list of Windows does the job when ours has nothing to show.
@@ -3814,7 +3833,7 @@ impl App {
         let g = |c: &Config| {
             let g = &c.general;
             let hides: Vec<Hide> = self.st.displays.iter().map(|d| c.bar.hide_on(&d.key)).collect();
-            let keys = (g.win_key, c.search.windows_start, g.alt_tab, g.media_keys, g.clips_key && c.feeds.clipboard, g.search_key);
+            let keys = (g.win_key, c.search.windows_start, g.alt_tab, g.elevated_switcher, g.media_keys, g.clips_key && c.feeds.clipboard, g.search_key);
             (hides, g.replace_taskbar, keys, c.home.notifications, c.bar.reserve_space, c.bar.hide, c.bar.backing)
         };
         if g(&was) != g(&now) {
@@ -3998,6 +4017,7 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
+        keys::elevated::configure(self.host, false);
         self.end_peek();
         wins::let_banner();
         // From now on nobody is told that this copy is running, so another one can take its place.

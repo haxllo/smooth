@@ -175,7 +175,10 @@ Replacing a part of the system is only acceptable if it can never leave you with
 - What the taskbar was like is written down **before** it is hidden.
 - A second, tiny process waits for the first. When Smooth quits, crashes or is killed, even together with its process tree, that one
   puts the taskbar back. After a crash it also starts Smooth again, unless it had been running for less than a minute.
-- No system file is touched, nothing is injected into other programs, no administrator rights are needed.
+- Smooth runs without administrator rights. It leaves system files alone and does not inject code into other programs.
+- If Windows still shows its own switcher over an administrator window, turn on **Settings → Shortcuts → Alt+Tab over administrator windows**.
+  Windows asks for approval when you turn it on and each time Smooth starts. Only the shortcut helper runs as administrator.
+  It quits when you turn the option off or exit Smooth. If you decline, Smooth keeps its usual shortcuts.
 - If all else fails: `smooth --restore`.
 
 ## Getting it
@@ -315,8 +318,8 @@ that one, because Google does not want other programs to.
   administrator is in front.
 - Night light has no public interface. Its tile switches it as long as Windows writes it down the way it does today, and
   otherwise opens the page Windows has for it. Casting has none either, so that tile always opens the page.
-- While a program that runs as administrator is in front, Windows keeps its keys from normal programs, and some games do the same. The Start
-  menu of Windows may be seen there for a moment before the one of Smooth takes its place, and Alt+Tab is the one of Windows.
+- Smooth uses Windows hotkeys for Win and Alt+Tab over administrator windows. If a shortcut is unavailable or the foreground app keeps
+  the keyboard, Windows may still show its own switcher or briefly show Start before Smooth opens.
 - Some parts have only been tested with made-up data, because the computer they were written on does not have the hardware:
   battery, laptop brightness, joining a Wi-Fi network.
 - Touch screens have been tried on one computer only. Not tried at all: input method editors, games in exclusive full screen.

@@ -243,6 +243,8 @@ pub struct Overlay {
     switch_style: GlassStyle,
     /// The shader glass window behind the shell when the glass theme is on.
     glass: Option<GlassRender>,
+    /// Optional timing samples, kept off disk until the transition has finished.
+    frame_trace: Option<Vec<(Instant, Duration)>>,
     wall: Option<Layer>,
     lens: Lens,
     thumbs: Thumbs,
@@ -395,6 +397,7 @@ impl Overlay {
             spared: 0,
             guest: 0,
             probe_ids: vec![],
+            frame_trace: std::env::var_os("SMOOTH_FRAME_TRACE").map(|_| Vec::with_capacity(120)),
             probe_targets: vec![],
             hide_at: None,
             out: false,
@@ -463,11 +466,11 @@ impl Overlay {
         self.glass.is_some()
     }
     /// One frame of the glass theme: the panes that are out, at this moment of their springs.
-    pub fn glass_tick(&mut self, st: &State, now: Instant) -> bool {
-        let Some(lens) = self.glass.as_mut() else { return false };
+    pub fn glass_tick(&mut self, st: &State, now: Instant) -> (bool, bool) {
+        let Some(lens) = self.glass.as_mut() else { return (false, false) };
         if self.side == Side::Gone {
             lens.hide();
-            return false;
+            return (false, false);
         }
         let mut list: Vec<&mut Surface> = Vec::with_capacity(16);
         for (_, s) in &mut self.bar {
@@ -480,11 +483,14 @@ impl Overlay {
             list.push(s);
         }
         let mut active: Vec<usize> = Vec::with_capacity(list.len());
+        let mut moving = false;
         for (i, s) in list.iter().enumerate() {
             // Settings keeps the ordinary theme material; the lens does not draw under it.
-            if matches!(s.what, What::Settings(_)) {
+            if s.what.in_settings() {
                 continue;
             }
+            let _ = s.glass.sync_lens(now);
+            moving |= s.glass.animating(now);
             let target = px(s.rect, self.scale);
             let visible = (s.glass.visible() || s.glass.leaving()) && s.glass.fade(now) > 0.001;
             if (visible || s.ink_deadline.is_some()) && target.w > 1.0 && target.h > 1.0 {
@@ -515,12 +521,14 @@ impl Overlay {
         }
         let mut panes: Vec<Pane> = Vec::with_capacity(active.len() + 1);
         if let Some(band) = self.band.as_ref().filter(|b| b.visible() || b.leaving()) {
+            let _ = band.sync_lens(now);
+            moving |= band.animating(now);
             let wash = st.pal.lens_wash();
             panes.push(Pane { rect: band.shape(now).rect, radius: 0.0, fade: band.fade(now), tint: [wash.r, wash.g, wash.b, wash.a] });
         }
         for &i in &active {
             let s = &*list[i];
-            if s.glass.on_band() {
+            if s.glass.on_band() && s.glass.settled(now) {
                 continue;
             }
             // The switcher gets an ink vote for its text and border, but the lens
@@ -543,9 +551,20 @@ impl Overlay {
             panes.push(Pane { rect: sh.rect, radius: sh.radius, fade, tint: [wash.r, wash.g, wash.b, wash.a] });
         }
         let held: Vec<Option<InkTone>> = active.iter().map(|&i| list[i].held_ink()).collect();
-        let drew = lens.render(&panes, self.scale);
+        let drew = lens.render(&panes, self.scale, moving);
+        if let Some(trace) = self.frame_trace.as_mut() {
+            if moving && drew && trace.len() < 120 {
+                trace.push((Instant::now(), now.elapsed()));
+            } else if !moving && !trace.is_empty() {
+                let ms = |d: Duration| d.as_micros() / 100;
+                let between: Vec<_> = trace.windows(2).map(|w| ms(w[1].0 - w[0].0)).collect();
+                let draw: Vec<_> = trace.iter().map(|t| ms(t.1)).collect();
+                glass_log(&format!("frames (0.1 ms): intervals={between:?} draw={draw:?}"));
+                trace.clear();
+            }
+        }
         let changed_panes = self.probe_ids != ids || self.probe_targets != targets;
-        if !ids.is_empty() && (drew || changed_panes) && !lens.ink_pending() {
+        if !ids.is_empty() && (drew && !moving || changed_panes) && !lens.ink_pending() {
             match lens.queue_ink_probe(&ids, &targets, &held, self.scale) {
                 Ok(()) => {
                     self.probe_ids = ids;
@@ -560,7 +579,7 @@ impl Overlay {
             self.probe_ids.clear();
             self.probe_targets.clear();
         }
-        changed
+        (changed, moving)
     }
 
     /// Glass made of a blurred picture of the wallpaper; `None` for live blur or a plain colour.
@@ -606,11 +625,11 @@ impl Overlay {
         let cx = Cx { gfx: &self.gfx, st, motion, ctx: self.ctx, scale: self.scale, lens: &self.lens, pal: st.pal };
         for s in self.bar.iter_mut().map(|b| &mut b.1).chain([&mut self.pop, &mut self.sheet, &mut self.menu, &mut self.note, &mut self.tip, &mut self.cargo].into_iter().flatten()) {
             // As in `refresh`, one that fails does not keep the others from it.
-            if !lens || matches!(s.what, What::Settings(_)) {
+            if !lens || s.what.in_settings() {
                 s.clear_ink();
             }
             let style = match &s.what {
-                What::Settings(_) => &self.system_style,
+                w if w.in_settings() => &self.system_style,
                 What::Switcher => &self.switch_style,
                 _ => &self.style,
             };
@@ -934,6 +953,11 @@ impl Overlay {
             (&mut self.tip, tip, grow),
         ];
         for (slot, want, anchor) in slots {
+            let style = match want.as_ref().map(|p| &p.what) {
+                Some(w) if w.in_settings() => &self.system_style,
+                Some(What::Switcher) => &self.switch_style,
+                _ => &self.style,
+            };
             // A picker can replace another popover in the same slot. Do not inherit its
             // ink, its moving rectangle, or the old page fading out over the new one.
             if want.as_ref().is_some_and(|p| p.what == What::Widget(Island::Wallpaper)) && slot.as_ref().is_some_and(|s| s.what != What::Widget(Island::Wallpaper)) {
@@ -944,15 +968,12 @@ impl Overlay {
             match (slot.as_mut(), want) {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
-                    let settings = matches!(p.what, What::Settings(_));
-                    let style = match &p.what {
-                        What::Settings(_) => &self.system_style,
-                        What::Switcher => &self.switch_style,
-                        _ => &self.style,
-                    };
-                    let pal = if settings {
+                    if p.what.in_settings() != s.what.in_settings() {
+                        s.clear_ink();
+                    }
+                    let pal = if p.what.in_settings() {
                         st.system_palette()
-                    } else if matches!(s.what, What::Settings(_)) {
+                    } else if s.what.in_settings() {
                         st.pal
                     } else {
                         s.palette(st)
@@ -994,13 +1015,7 @@ impl Overlay {
                         continue;
                     }
                     let make = || -> Result<Surface> {
-                        let settings = matches!(p.what, What::Settings(_));
-                        let style = match &p.what {
-                            What::Settings(_) => &self.system_style,
-                            What::Switcher => &self.switch_style,
-                            _ => &self.style,
-                        };
-                        let pal = if settings { st.system_palette() } else { st.pal };
+                        let pal = if p.what.in_settings() { st.system_palette() } else { st.pal };
                         let s = Surface::new(&cx.with_pal(pal), style, size, &p.what, r, anchor)?;
 
                         // A notification must not cover what somebody has opened.
@@ -1046,6 +1061,7 @@ impl Overlay {
                         What::StartFolder(_) => s.fold(motion, folder_icon),
                         _ => match source(&s.what, &self.bar) {
                             Some(to) => s.fold(motion, Some(to)),
+                            None if self.style.lens && !s.what.in_settings() && s.what != What::Switcher && s.rect.w.min(s.rect.h) >= 150.0 => s.glass.pop_out(motion.popover()),
                             None => s.glass.pop_out(motion.popover().mul_f32(0.5)),
                         },
                     });
@@ -1666,7 +1682,7 @@ impl Overlay {
 
     /// What was open is gone, but the blur of the islands may still be the one from before.
     fn freshen(&self) {
-        if matches!(self.style.backdrop, Backdrop::Live) {
+        if !self.style.lens && matches!(self.style.backdrop, Backdrop::Live) {
             for (_, s) in &self.bar {
                 let _ = s.glass.freshen();
             }

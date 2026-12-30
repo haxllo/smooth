@@ -9,6 +9,11 @@ use windows::Win32::System::Threading::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+pub mod elevated;
+mod hotkeys;
+pub(crate) use hotkeys::behind;
+pub use hotkeys::foreground_changed;
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Key {
     /// The Windows key on its own.
@@ -139,6 +144,7 @@ struct Verdict {
     mask: bool,
     key: Option<Key>,
 }
+#[derive(Default)]
 struct On {
     win_only: bool,
     win: bool,
@@ -562,7 +568,9 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
                 on.locked = (v == VK_TAB && on.alt_tab || on.above_tab) && down && !on.switching && crate::wins::front_is_locked();
                 // Tried out before it matters: once Windows has seen Win it is too late.
                 on.deaf = probe && !mask_key();
-                let v = STATE.with_borrow_mut(|(m, _)| m.step(vk, down, &on, k.time, injected));
+                let verdict = STATE.with_borrow_mut(|(m, _)| m.step(vk, down, &on, k.time, injected));
+                hotkeys::after_key(v, down, &verdict);
+                let v = verdict;
                 if v.key == Some(Key::Native(VK_S.0, true)) {
                     SNIP.store(GetTickCount64(), Relaxed);
                 }
@@ -594,6 +602,7 @@ unsafe extern "system" fn hook(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
 /// Install the hook. Does nothing if it is already there. If Windows refuses, the next call tries again.
 pub fn start(post: Post<Key>) {
     if THREAD.load(Relaxed) != 0 {
+        foreground_changed();
         return;
     }
     let (tx, rx) = std::sync::mpsc::channel();
@@ -602,9 +611,13 @@ pub fn start(post: Post<Key>) {
         STATE.set((Machine::default(), Some(post)));
         let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(hook), None, 0) else { return };
         THREAD.store(GetCurrentThreadId(), Relaxed);
+        let mut shortcuts = hotkeys::Shortcuts::new();
         let _ = tx.send(());
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {}
+        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+            shortcuts.message(&m);
+        }
+        drop(shortcuts);
         let _ = UnhookWindowsHookEx(h);
         THREAD.store(0, Relaxed);
     });

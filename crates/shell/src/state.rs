@@ -62,6 +62,14 @@ pub enum What {
     Welcome(u8),
 }
 
+impl What {
+    /// These menus are part of Settings even when they outlive the sheet during dismissal.
+    pub fn in_settings(&self) -> bool {
+        use Menu::*;
+        matches!(self, Self::Settings(_) | Self::Menu(Language | Calendar | SecondCalendar | Fonts | Screens | Date | AtRest | Engine | Drive | Adapter | Card | Limits | Reset(_)))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quick {
     Main,

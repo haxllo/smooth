@@ -46,6 +46,8 @@ pub enum Msg {
     /// What is pinned in the Start menu of Windows, if it tells.
     StartPins(Option<Vec<smooth_core::tasks::Shortcut>>),
     Key(os::keys::Key),
+    /// A desktop frame has passed while a live glass panel is moving.
+    GlassFrame,
     Track(Option<os::media::Track>),
     Players(Vec<os::media::Player>),
     /// Recordings of the song with that key; `None` if nobody answered.
@@ -175,6 +177,23 @@ impl Link {
         let me = Mutex::new(self.clone());
         Arc::new(move |v| me.lock().unwrap().send(wrap(v)))
     }
+}
+
+/// WM_TIMER rounds short intervals up. Follow desktop frames only during motion,
+/// without blocking the input thread or accumulating requests behind a slow GPU.
+pub fn glass_frames(link: &Link) -> std::sync::mpsc::SyncSender<()> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let link = link.clone();
+    thread("glass frames", move || {
+        while rx.recv().is_ok() {
+            let start = Instant::now();
+            if unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_err() || start.elapsed() < Duration::from_millis(2) {
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            link.send(Msg::GlassFrame);
+        }
+    });
+    tx
 }
 
 /// Loads pictures. Windows takes some 35 ms for one icon of a store app, hence several threads.

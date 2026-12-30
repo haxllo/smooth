@@ -67,6 +67,16 @@ blur between backdrop and tint that takes care of those (`Glass::over`).
 Windows draws a live backdrop again only where something in front of it changes. After a panel has closed, the islands could stay grey until the
 pointer passed over them, so they get a veil too faint to see for a moment (`Glass::freshen`).
 
+The Glass theme draws its own lens. Settings and its dropdowns keep the system material and text colour throughout their lifetime,
+including while the sheet or a menu closes. `What::in_settings` keeps them out of the lens and its background colour sampling.
+
+During a transition the lens and the clip around the content use the same spring sample. A worker waits for `DwmFlush` and asks the
+shell for the next frame. There is room for one pending request and a timer takes over if the compositor stops responding. The lens
+can reuse the prepared desktop blur for up to 220 ms while moving. It refreshes the blur and returns to full quality when it settles.
+
+Set `SMOOTH_FRAME_TRACE=1` before launch to record up to 120 samples per transition in `glass.log`. Each line reports intervals between
+successful frame submissions and CPU time spent preparing each frame, in tenths of a millisecond. The display can present them later.
+
 ## Movement
 
 `motion` describes springs by angular frequency and damping, and keeps an exact model of each one that runs. When a movement is
@@ -151,10 +161,22 @@ fails, Windows never hears that Win is down, and what it would have done with Wi
 Win on its own and Alt+Tab are taken, everything else stays with Windows. A Store app in full screen, or a small one kept on top, gives way to nobody but Windows,
 so there Alt+Tab is left to it, too.
 
-The hook hears nothing at all while a program that runs as administrator is in front, and some games have the same effect. There Windows opens its own
-Start, whatever we do. But it also tells everybody which window comes to the front. When that is its Start, and the key is ours, theirs is closed with the
-command its button has, and ours opens (`shell/start.rs`). While theirs is open, Windows gives the keyboard to nobody else, so it has to go first. If
-ours was open already, the key was meant to close it, and it stays closed. Win+E and the like, and Alt+Tab, are left to Windows there.
+The hook can miss a press while a program running as administrator is in front. For that foreground, Smooth registers Win and Alt as Windows
+hotkeys according to the user's Start and switcher settings (`platform/keys/hotkeys.rs`). A shortcut window holds focus while the modifier is
+down, so the same state machine can handle its release or Tab. The original window stays first in the switcher and gets focus back for other
+shortcuts. A timer returns focus if a release is missed. Registration ends when an ordinary window comes forward.
+
+For apps that still get the Windows switcher, `general.elevated_switcher` opts into a separate Alt+Tab helper
+(`platform/keys/elevated.rs`). It is off by default. Windows asks for approval on enable and at startup. Declining leaves the
+registered hotkeys in place. The helper checks the host window, process and executable before installing its hook. Once the helper
+signals it is ready, Smooth stops registering Alt. Win handling stays in the main process.
+
+The helper starts a switch only over an elevated foreground window. It sends the host fixed commands to step forward or back,
+finish or cancel. The normal shell still draws the carousel and activates the selected window. The helper exits when the host
+disappears or clears the session property, including when Alt+Tab is turned off.
+
+If registration or focus fails, or a game keeps its keys, Windows may still open Start. When that happens and the key is ours, Smooth closes it
+with the command its button has, then opens its own (`shell/start.rs`). If ours was open already, the key was meant to close it, and it stays closed.
 
 Who wants the Start menu of Windows can have it. Then the hook leaves Win alone and Ctrl+Esc to Windows, nothing is closed any more, and our button
 presses Ctrl+Esc: a hidden taskbar may not listen to its own command.

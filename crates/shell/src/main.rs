@@ -47,6 +47,12 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let arg = |i: usize| args.get(i).map_or("", |s| s.as_str());
     let first = arg(0);
+    if first == "--switch-helper" {
+        if let (Ok(host), Ok(token)) = (arg(1).parse(), arg(2).parse()) {
+            smooth_platform::keys::elevated::run(host, token);
+        }
+        return;
+    }
     if matches!(first, "--render" | "--help" | "-h" | "/?" | "--version") {
         // A program without a console can still write to the one it was started from.
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
@@ -90,8 +96,8 @@ fn main() {
 }
 
 fn run(trial: bool) {
-    // The glass panes are redrawn from a 8 ms timer while they move; without this the
-    // system timer's 15.6 ms grain stretches that to a visible ~31 ms step.
+    // Moving glass follows DWM. Keep short timers precise for the idle lens
+    // and for the fallback when the compositor stops signalling frames.
     let _ = unsafe { windows::Win32::Media::timeBeginPeriod(1) };
     let since = Instant::now();
     while !guard::alone() {

@@ -492,7 +492,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "alerts.shots",
             "alerts.downloads",
         ],
-        Page::Keys => &["general.win_key", "general.alt_tab", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
+        Page::Keys => &["general.win_key", "general.alt_tab", "general.elevated_switcher", "general.media_keys", "general.clips_key", "general.search_key", "switcher.same_app"],
         Page::Ai => &["ai.t3", "ai.claude", "ai.codex", "ai.ask_claude", "ai.ask_codex", "ai.orca", "ai.number", "ai.both", "ai.count", "ai.detail", "ai.grouped", "ai.warn"],
         Page::Feeds => &["weather.units", "weather.air"],
         Page::Privacy => &["feeds.clipboard", "feeds.skip_secrets", "feeds.forget_days", "feeds.remember"],
@@ -1188,6 +1188,9 @@ fn keys(l: &mut List) {
     l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X"), cfg.general.win_key, |c| c.general.win_key ^= true);
     l.toggle("Alt+Tab", tr("Live window switcher; type to filter, Del or Ctrl+W closes"), cfg.general.alt_tab, |c| c.general.alt_tab ^= true);
     if cfg.general.alt_tab {
+        l.toggle(tr("Alt+Tab over administrator windows"), tr("Ask for administrator approval for the shortcut helper when Smooth starts"), cfg.general.elevated_switcher, |c| {
+            c.general.elevated_switcher ^= true
+        });
         l.toggle(tr("Alt and the key above Tab"), tr("Goes through the windows of the app in front"), cfg.switcher.same_app, |c| c.switcher.same_app ^= true);
     }
     l.toggle(tr("Volume keys"), tr("The pill shows the volume instead of the Windows bubble"), cfg.general.media_keys, |c| c.general.media_keys ^= true);
@@ -1462,6 +1465,28 @@ fn short_url(u: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dropdowns_stay_on_the_settings_material() {
+        use crate::ui::tests::{screen, state, Easel};
+        let easel = Easel::new();
+        let mut st = state();
+        st.cfg.look.skin = Skin::Glass;
+        st.colour(false, st.accent);
+        let mut found = 0;
+        for page in Page::ALL {
+            let out = easel.draw(&st, screen(1080.0), (600.0, 1800.0), |ui| body(ui, page));
+            for spot in out.spots {
+                if let Act::Open(w @ What::Menu(_)) = spot.act {
+                    assert!(w.in_settings(), "{w:?} on {page:?}");
+                    found += 1;
+                }
+            }
+        }
+        assert!(found > 5);
+        assert!(!What::Menu(Menu::Bar).in_settings());
+        assert!(!What::Menu(Menu::Keyboard).in_settings());
+    }
+
     #[test]
     fn every_setting_is_on_one_page_or_stays_when_all_start_over() {
         // What people have put together themselves, or what is not on a page at all.

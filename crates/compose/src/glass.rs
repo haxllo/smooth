@@ -1,7 +1,7 @@
 //! A piece of glass: backdrop, tint, rim, shadow and content that all follow one shape.
 //!
-//! The shape is five numbers in one property set. Springs run on those numbers inside the
-//! compositor, and everything else is an expression of them, so no part can lag behind another.
+//! The shape is five numbers in one property set. The live lens and the compositor clip
+//! share one spring sample. Other materials run their springs entirely in the compositor.
 use crate::effect::Effect;
 use crate::gfx::Gfx;
 use smooth_motion::{Animated, Spring};
@@ -122,19 +122,38 @@ pub struct Glass {
     pressed: Cell<bool>,
     bare: Cell<bool>,
     lifted: Cell<(f32, f32)>,
-    fade_until: Cell<Option<Instant>>,
-    /// How long the current `pop_out` runs; `fade_until` is when it ends.
-    fade_len: Cell<Duration>,
-    /// A `pop_in` still running: when it started, for how long, and the point it grows from.
-    /// The lens pane has to follow the same zoom and fade as the content.
-    pop_in: Cell<Option<PopIn>>,
+    lens: Cell<bool>,
+    moving: Cell<bool>,
+    transition: Cell<Option<Transition>>,
     /// Blurs what other glass of the same window shows underneath.
     frost: RefCell<Option<SpriteVisual>>,
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
 
-type PopIn = (Instant, Duration, (f32, f32));
+/// Mirror the root visual's opacity and scale, including interruptions.
+#[derive(Clone, Copy)]
+struct Transition {
+    start: Instant,
+    time: Duration,
+    pivot: (f32, f32),
+    from: (f32, f32),
+    to: (f32, f32),
+    smooth_exit: bool,
+}
+
+impl Transition {
+    fn at(self, now: Instant) -> (f32, f32) {
+        let elapsed = now.saturating_duration_since(self.start);
+        if elapsed >= self.time {
+            return self.to;
+        }
+        let t = elapsed.as_secs_f32() / self.time.as_secs_f32();
+        let t = if self.smooth_exit { t * t * (3.0 - 2.0 * t) } else { ease_out(t) };
+        let mix = |a: f32, b: f32| a + (b - a) * t;
+        (mix(self.from.0, self.to.0), mix(self.from.1, self.to.1))
+    }
+}
 
 impl Glass {
     pub fn new(gfx: &Rc<Gfx>, overlay: (f32, f32)) -> Result<Glass> {
@@ -209,9 +228,9 @@ impl Glass {
             pressed: Cell::new(false),
             bare: Cell::new(false),
             lifted: Cell::new((0.0, 0.0)),
-            fade_until: Cell::new(None),
-            fade_len: Cell::new(Duration::ZERO),
-            pop_in: Cell::new(None),
+            lens: Cell::new(false),
+            moving: Cell::new(false),
+            transition: Cell::new(None),
             frost: RefCell::new(None),
         })
     }
@@ -234,6 +253,15 @@ impl Glass {
     }
 
     pub fn style(&self, s: &GlassStyle, p: &Palette) -> Result<()> {
+        if self.lens.replace(s.lens) != s.lens {
+            // The two drivers must never write to the same property at once.
+            self.moving.set(false);
+            for (a, name) in self.values.borrow_mut().iter_mut().zip(NAMES) {
+                self.props.StopAnimation(name)?;
+                a.set(a.target());
+                self.props.InsertScalar(name, a.target())?;
+            }
+        }
         if s.lens || s.bare {
             // The shader glass window behind this surface already carries the
             // backdrop, tint, rim and shadow, or this surface is bare (switcher).
@@ -242,6 +270,9 @@ impl Glass {
             self.tint.SetIsVisible(false)?;
             self.shadow.SetIsVisible(false)?;
             self.rim.SetIsVisible(false)?;
+            if let Some(f) = &*self.frost.borrow() {
+                f.SetIsVisible(false)?;
+            }
             return Ok(());
         }
         self.backdrop.SetIsVisible(true)?;
@@ -352,7 +383,15 @@ impl Glass {
             if a.target() == target[i] && (spring.is_some() || a.settled(now)) {
                 continue;
             }
-            drive(&self.gfx.compositor, &self.props, NAMES[i], a, target[i], spring, now)?;
+            if self.lens.get() {
+                a.go(now, target[i], spring);
+                self.props.InsertScalar(NAMES[i], a.value(now))?;
+                if !a.settled(now) {
+                    self.moving.set(true);
+                }
+            } else {
+                drive(&self.gfx.compositor, &self.props, NAMES[i], a, target[i], spring, now)?;
+            }
         }
         Ok(())
     }
@@ -360,6 +399,10 @@ impl Glass {
     /// stuck on its way, and nothing tells.
     pub fn settle(&self) -> Result<()> {
         let now = Instant::now();
+        if self.lens.get() {
+            self.moving.set(true);
+            return self.sync_lens(now);
+        }
         for (a, name) in self.values.borrow_mut().iter_mut().zip(NAMES) {
             if a.settled(now) {
                 let to = a.target();
@@ -368,11 +411,27 @@ impl Glass {
         }
         Ok(())
     }
+    /// Update only the clip and the pinned content position, with exactly the time
+    /// used to draw this frame of refraction. Nothing is repainted or laid out here.
+    pub fn sync_lens(&self, now: Instant) -> Result<()> {
+        if self.moving.get() {
+            for (a, name) in self.values.borrow().iter().zip(NAMES) {
+                self.props.InsertScalar(name, a.value(now))?;
+            }
+            self.moving.set(!self.settled(now));
+        }
+        Ok(())
+    }
+    pub fn animating(&self, now: Instant) -> bool {
+        self.moving.get() || self.transition.get().is_some_and(|t| now < t.start + t.time)
+    }
     /// Where it is on screen right now, following a running `pop_in`/`pop_out` zoom the way
     /// the content's root visual does: the pane the lens draws must not pop in ahead of it.
     pub fn shape(&self, now: Instant) -> Shape {
         let s = self.raw_shape(now);
-        let (_, zoom, (cx, cy)) = pop_at(now, self.pop_in.get(), self.fade_until.get(), self.fade_len.get(), (s.rect.cx(), s.rect.cy()));
+        let Some(transition) = self.transition.get() else { return s };
+        let (cx, cy) = transition.pivot;
+        let zoom = transition.at(now).1;
         if zoom == 1.0 {
             return s;
         }
@@ -387,7 +446,7 @@ impl Glass {
     }
     /// Opacity of the pane right now: `pop_in` fades up, `pop_out` fades down, else 1.
     pub fn fade(&self, now: Instant) -> f32 {
-        pop_at(now, self.pop_in.get(), self.fade_until.get(), self.fade_len.get(), (0.0, 0.0)).0
+        self.transition.get().map_or(1.0, |t| t.at(now).0)
     }
     pub fn target(&self) -> Shape {
         let v = self.values.borrow();
@@ -407,18 +466,14 @@ impl Glass {
     }
     pub fn show(&self) -> Result<()> {
         self.visible.set(true);
-        self.fade_until.set(None);
-        self.fade_len.set(Duration::ZERO);
-        self.pop_in.set(None);
+        self.transition.set(None);
         self.root.SetIsVisible(true)?;
         fade(&self.root, None, 1.0, Duration::ZERO, Duration::ZERO)?;
         scale(&self.root, None, 1.0, None, Duration::ZERO)
     }
     pub fn hide(&self) -> Result<()> {
         self.visible.set(false);
-        self.fade_until.set(None);
-        self.fade_len.set(Duration::ZERO);
-        self.pop_in.set(None);
+        self.transition.set(None);
         self.root.SetIsVisible(false)
     }
     /// Have all of it drawn again for a moment. Windows keeps the blur it has until something in front of
@@ -477,7 +532,7 @@ impl Glass {
             return Ok(());
         }
         self.root.SetCenterPoint(Vector3 { X: from.0, Y: from.1, Z: 0.0 })?;
-        self.pop_in.set(Some((Instant::now(), time, from)));
+        self.transition.set(Some(Transition { start: Instant::now(), time, pivot: from, from: (0.0, 0.93), to: (1.0, 1.0), smooth_exit: false }));
         fade(&self.root, Some(0.0), 1.0, time, Duration::ZERO)?;
         zoom(&self.root, Some(0.93), 1.0, time)
     }
@@ -485,31 +540,41 @@ impl Glass {
         if time.is_zero() || !self.visible() {
             return self.hide();
         }
-        self.fade_out(time)?;
-        zoom(&self.root, None, 0.96, time)
+        let now = Instant::now();
+        let current = self.transition.get();
+        let pivot = current.map_or_else(|| self.raw_shape(now).rect.center_point(), |t| t.pivot);
+        let from = current.map_or((1.0, 1.0), |t| t.at(now));
+        self.root.SetCenterPoint(Vector3 { X: pivot.0, Y: pivot.1, Z: 0.0 })?;
+        self.visible.set(false);
+        let smooth_exit = self.lens.get();
+        self.transition.set(Some(Transition { start: now, time, pivot, from, to: (0.0, 0.96), smooth_exit }));
+        let curve = if smooth_exit { ease_both } else { ease };
+        fade_by(curve, &self.root, Some(from.0), 0.0, time, Duration::ZERO)?;
+        zoom_by(curve, &self.root, Some(from.1), 0.96, time)
     }
     /// Appear in place. On its way out it turns around where it is.
     pub fn fade_in(&self, time: Duration) -> Result<()> {
-        let from = (!self.leaving()).then_some(0.0);
+        let now = Instant::now();
+        let from = if self.leaving() { self.fade(now) } else { 0.0 };
         self.visible.set(true);
-        self.fade_until.set(None);
+        self.transition.set(Some(Transition { start: now, time, pivot: (0.0, 0.0), from: (from, 1.0), to: (1.0, 1.0), smooth_exit: false }));
         self.root.SetIsVisible(true)?;
-        fade(&self.root, from, 1.0, time, Duration::ZERO)
+        fade(&self.root, Some(from), 1.0, time, Duration::ZERO)
     }
     pub fn fade_out(&self, time: Duration) -> Result<()> {
+        let now = Instant::now();
+        let from = self.fade(now);
         self.visible.set(false);
-        self.pop_in.set(None);
-        self.fade_len.set(time);
-        self.fade_until.set(Some(Instant::now() + time));
-        fade(&self.root, None, 0.0, time, Duration::ZERO)
+        self.transition.set(Some(Transition { start: now, time, pivot: (0.0, 0.0), from: (from, 1.0), to: (0.0, 1.0), smooth_exit: false }));
+        fade(&self.root, Some(from), 0.0, time, Duration::ZERO)
     }
     /// On its way out, but still to be seen.
     pub fn leaving(&self) -> bool {
-        self.fade_until.get().is_some()
+        !self.visible() && self.transition.get().is_some()
     }
     /// Finish a `pop_out`. Returns when to call again.
     pub fn tick(&self, now: Instant) -> Result<Option<Instant>> {
-        match self.fade_until.get() {
+        match self.transition.get().filter(|_| !self.visible()).map(|t| t.start + t.time) {
             Some(t) if now >= t => self.hide().map(|_| None),
             other => Ok(other),
         }
@@ -568,6 +633,9 @@ fn fade_by(ease: impl Fn(&Compositor) -> Result<CubicBezierEasingFunction>, v: &
 const SIDES: [&HSTRING; 2] = [h!("Scale.X"), h!("Scale.Y")];
 
 pub fn zoom(v: &impl Interface, from: Option<f32>, to: f32, time: Duration) -> Result<()> {
+    zoom_by(ease, v, from, to, time)
+}
+fn zoom_by(ease: impl Fn(&Compositor) -> Result<CubicBezierEasingFunction>, v: &impl Interface, from: Option<f32>, to: f32, time: Duration) -> Result<()> {
     let v: Visual = v.cast()?;
     let c = v.Compositor()?;
     let a = c.CreateScalarKeyFrameAnimation()?;
@@ -629,34 +697,21 @@ pub fn ease(c: &Compositor) -> Result<CubicBezierEasingFunction> {
     c.CreateCubicBezierEasingFunction(Vector2 { X: 0.16, Y: 1.0 }, Vector2 { X: 0.3, Y: 1.0 })
 }
 
-/// The same easing, as the lens pane needs it in Rust. Close enough that pane and content
-/// move together; exactness here is not worth a curve solver.
-fn ease_out(t: f32) -> f32 {
-    1.0 - (1.0 - t).powi(3)
+/// With linear time control points the y component is exactly smoothstep.
+fn ease_both(c: &Compositor) -> Result<CubicBezierEasingFunction> {
+    c.CreateCubicBezierEasingFunction(Vector2 { X: 1.0 / 3.0, Y: 0.0 }, Vector2 { X: 2.0 / 3.0, Y: 1.0 })
 }
 
-/// Opacity, zoom and zoom centre of a pane's pop transition at `now`. `enter` is
-/// `(start, length, point)` of a running `pop_in`; `leave` is the end and length of a
-/// running `pop_out` (which zooms around `centre`). Matches what `pop_in`/`pop_out`
-/// animate on the compositor's root visual.
-fn pop_at(now: Instant, enter: Option<PopIn>, leave: Option<Instant>, leave_len: Duration, centre: (f32, f32)) -> (f32, f32, (f32, f32)) {
-    if let Some((start, len, from)) = enter {
-        if !len.is_zero() {
-            let t = now.saturating_duration_since(start).as_secs_f32() / len.as_secs_f32();
-            if t < 1.0 {
-                let e = ease_out(t.clamp(0.0, 1.0));
-                return (e, 0.93 + 0.07 * e, from);
-            }
-        }
+/// Solve the time component of the same cubic Bezier as `ease`. Its derivative
+/// stays positive, so Newton's method converges in a few iterations.
+fn ease_out(t: f32) -> f32 {
+    let mut u = t;
+    for _ in 0..5 {
+        let x = ((0.58 * u - 0.06) * u + 0.48) * u;
+        let dx = (1.74 * u - 0.12) * u + 0.48;
+        u = (u - (x - t) / dx).clamp(0.0, 1.0);
     }
-    if let (Some(end), len) = (leave, leave_len) {
-        if !len.is_zero() {
-            let left = end.saturating_duration_since(now).as_secs_f32() / len.as_secs_f32();
-            let e = ease_out((1.0 - left).clamp(0.0, 1.0));
-            return (1.0 - e, 1.0 - 0.04 * e, centre);
-        }
-    }
-    (1.0, 1.0, centre)
+    1.0 - (1.0 - u).powi(3)
 }
 
 #[cfg(test)]
@@ -664,15 +719,61 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pop_in_fades_up_and_pop_out_fades_down() {
-        let t0 = Instant::now();
-        let len = Duration::from_millis(140);
-        let half = t0 + len / 2;
-        let (fade, zoom, at) = pop_at(half, Some((t0, len, (10.0, 20.0))), None, Duration::ZERO, (0.0, 0.0));
-        assert!(fade > 0.0 && fade < 1.0 && zoom > 0.93 && zoom < 1.0 && at == (10.0, 20.0));
-        let (fade, zoom, at) = pop_at(half, None, Some(t0 + len), len, (30.0, 40.0));
-        assert!(fade > 0.0 && fade < 1.0 && zoom > 0.96 && zoom < 1.0 && at == (30.0, 40.0));
-        assert_eq!(pop_at(t0, None, None, Duration::ZERO, (0.0, 0.0)), (1.0, 1.0, (0.0, 0.0)));
-        assert_eq!(pop_at(t0 + len, None, Some(t0 + len), len, (0.0, 0.0)), (0.0, 0.96, (0.0, 0.0)));
+    fn live_panel_and_content_clip_shrink_together() -> Result<()> {
+        use windows::Win32::System::WinRT::*;
+        let options = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(options)? };
+        let gfx = Gfx::new()?;
+        let glass = Glass::new(&gfx, (1920.0, 1080.0))?;
+        let mut style = GlassStyle::new(&gfx, Backdrop::Solid, 1.0, (0.0, 1.0), (0.0, 1.0))?;
+        style.lens = true;
+        glass.style(&style, &Palette::glass(false, 0.62))?;
+        glass.set_anchor(0.5, 1.0)?;
+        let small = Shape { rect: rect(890.0, 1028.0, 140.0, 40.0), radius: 20.0 };
+        glass.move_to(Shape { rect: rect(620.0, 368.0, 680.0, 700.0), radius: 32.0 }, None)?;
+        glass.move_to(small, Some(Spring::new(37.8, 1.0)))?;
+        let start = Instant::now();
+        let mut previous = 700.0;
+        for frame in 0..32 {
+            let now = start + Duration::from_millis(8 * frame);
+            glass.sync_lens(now)?;
+            let shape = glass.shape(now);
+            assert!(shape.rect.h <= previous && shape.rect.h >= small.rect.h);
+            previous = shape.rect.h;
+            for (name, expected) in NAMES.into_iter().zip(glass.numbers(shape)) {
+                let mut actual = 0.0;
+                glass.props.TryGetScalar(name, &mut actual)?;
+                assert!((expected - actual).abs() < 0.001, "frame {frame} {name}: {expected} vs {actual}");
+            }
+        }
+        assert_eq!(glass.shape(start + Duration::from_secs(1)), small);
+        assert!(!glass.animating(start + Duration::from_secs(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn lens_uses_the_compositor_curve() {
+        for i in 0..=100 {
+            let u = i as f32 / 100.0;
+            let v = 1.0 - u;
+            let time = 3.0 * v * v * u * 0.16 + 3.0 * v * u * u * 0.3 + u.powi(3);
+            assert!((ease_out(time) - (1.0 - v.powi(3))).abs() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn reversing_an_opening_keeps_its_scale_and_opacity() {
+        let start = Instant::now();
+        let time = Duration::from_millis(140);
+        let enter = Transition { start, time, pivot: (10.0, 20.0), from: (0.0, 0.93), to: (1.0, 1.0), smooth_exit: false };
+        let at = start + time / 5;
+        let from = enter.at(at);
+        let leave = Transition { start: at, from, to: (0.0, 0.96), smooth_exit: true, ..enter };
+        assert_eq!(leave.at(at), enter.at(at));
+        assert!(from.0 > 0.0 && from.0 < 1.0 && from.1 > 0.93 && from.1 < 1.0);
+        assert_eq!(leave.at(at + time / 2).0, from.0 / 2.0);
+        assert_eq!(leave.at(at + time), (0.0, 0.96));
+        let fold = Transition { from: (1.0, 1.0), to: (0.0, 1.0), ..leave };
+        assert_eq!(fold.at(at + time / 2).1, 1.0);
     }
 }

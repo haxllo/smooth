@@ -31,7 +31,7 @@ cbuffer CB : register(b0)
     float4 uC;      // x: contrast  y: rim gain  z: rimWidth px  w: shade (inner dark line)
     float4 uD;      // x: light angle deg  y: outer shadow opacity at the outline (0 = none)  z: shadow offset down CSS px  w: how far the shadow reaches, CSS px
     float4 uTint;   // rgb, a
-    float4 uPass;   // xy: source texel size (down pass)  zw: output size px (down pass)
+    float4 uPass;   // down pass: xy source texel size, zw output size. Glass pass: x = in motion.
     float4 uExt;    // x: non-finite check 0/1  y: debug 0 = normal, 1 = write raw offsets, 2 = no rim shift (zoom term only)  z: region pad px
                     // w: 1 = point sampling of the sharp backdrop (what the screenshot shows), 0 = bilinear
     float4 uSub;    // xy: shift of the glass centre from the window centre, device px (sub pixel placement; also where a SHAPE sits inside a larger window)
@@ -603,6 +603,9 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         cov = 1.0;
     } else if (uExt.w > 0.5) {
         cov = saturate(DE * s * 2.0);
+    } else if (uPass.x > 0.5) {
+        // A one-pixel coverage ramp while moving, full subpixel coverage at rest.
+        cov = saturate(DE * s + 0.5);
     } else if (uClassic.w > 0.5) {
         float dev = DE * s;
         if (dev <= -0.75) {
@@ -687,7 +690,13 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float disp = (travelDip > 1e-4) ? sep_px / (travelDip * s) : 0.0;
         float3 k = float3(1.0 + disp, 1.0, 1.0 - disp);
         float3 c;
-        if (uExt.w > 0.5 && lod < 0.001)
+        [branch] if (uPass.x > 0.5)
+        {
+            // Keep the same displacement and lighting. Read the prepared frost
+            // once per pixel instead of splitting three nearly identical rays.
+            c = tA.SampleLevel(sLin, q0 / uWin.zw, max(lod, log2(max(major, 1.0)) - 1.0)).rgb;
+        }
+        else if (uExt.w > 0.5 && lod < 0.001)
         {
             // POINT sampling: the displacement filter of the browser reads the source pixel that holds the displaced position (rounded to a
             // whole pixel), per channel. The screenshot shows it: 1 px lines stay 1 px crisp and the colour fringe is made of pure channel steps

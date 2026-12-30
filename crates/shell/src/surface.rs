@@ -3,7 +3,7 @@
 use crate::state::{Act, Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, go, scale, zoom};
+use smooth_compose::glass::{fade, fade_late, go, scale, zoom};
 use smooth_compose::glass_ps::InkTone;
 use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Verse, Wave};
 use smooth_compose::play;
@@ -1249,7 +1249,7 @@ impl Surface {
     /// backdrop has been voted, otherwise the shell's palette. Settings always
     /// keeps the ordinary theme palette so it stays readable in the glass theme.
     pub fn palette(&self, st: &State) -> Palette {
-        if matches!(self.what, What::Settings(_)) {
+        if self.what.in_settings() {
             return st.system_palette();
         }
         match self.ink {
@@ -1397,7 +1397,13 @@ impl Surface {
             // The pages change places even if they do not move: one of them would stay for good.
             let entered = next.enter(cx.motion, self.glass.anchor());
             let was = std::mem::replace(&mut self.page, next);
-            let left = was.leave(out);
+            // Keep the outgoing content on the shrinking pane until the bar is
+            // coming back. The opening curve would erase it in the first frame.
+            let left = if self.lens && matches!(what, What::Island(_)) {
+                fade_late(&was.root, 0.0, out, Duration::ZERO).and_then(|_| fade_late(&was.above, 0.0, out, Duration::ZERO))
+            } else {
+                was.leave(out)
+            };
             self.old.push((was, Instant::now() + out));
             entered.and(left)?;
         } else if palette_changed {

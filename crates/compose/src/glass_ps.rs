@@ -81,6 +81,7 @@ pub struct Look {
     /// Contact shadow: opacity at the outline, offset down, and reach, CSS px.
     pub shadow: [f32; 3],
     pub fade: f32,
+    pub moving: bool,
 }
 
 impl Look {
@@ -108,6 +109,7 @@ impl Look {
             tint,
             shadow: [0.16, 2.0, 30.0],
             fade: 1.0,
+            moving: false,
         }
     }
 
@@ -483,7 +485,7 @@ impl GlassPs {
             c: [look.contrast, look.rim, look.rim_width, look.shade],
             d: [look.light, look.shadow[0], look.shadow[1], look.shadow[2]],
             tint: look.tint,
-            pass: [0.0; 4],
+            pass: [look.moving as u8 as f32, 0.0, 0.0, 0.0],
             ext: [0.0, 0.0, 0.0, 0.0],
             // The glass centre against the buffer centre.
             sub: [bx + bw * 0.5 - buffer.0 as f32 * 0.5, by + bh * 0.5 - buffer.1 as f32 * 0.5, 0.0, 0.0],

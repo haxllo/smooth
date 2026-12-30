@@ -12,6 +12,7 @@ use crate::glass_ps::{GlassPs, InkTone, Look};
 use smooth_shapes::{rect, Rect};
 use std::cell::Cell;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows::core::{w, IUnknown, Interface, PCWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HMODULE, HWND, LPARAM, LRESULT, RECT as WINRECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::*;
@@ -54,6 +55,7 @@ pub struct Lens {
     /// One diagnostic line per run of the same failure or wait, not one per frame.
     noted: bool,
     last_key: Option<Vec<u64>>,
+    prepared: Option<Instant>,
     scale: f32,
     /// Ink vote in flight: the surface ids and pane rects it belongs to, and how many votes.
     ink_ids: Vec<u64>,
@@ -116,6 +118,7 @@ impl Lens {
             dirty: Cell::new(true),
             noted: false,
             last_key: None,
+            prepared: None,
             scale: 1.0,
             ink_ids: Vec::new(),
             ink_shapes: Vec::new(),
@@ -143,7 +146,7 @@ impl Lens {
     /// corner radius, opacity and glass wash. `scale` is device pixels per CSS pixel
     /// (the shader works in CSS units for its optics). Returns whether a frame was
     /// presented.
-    pub fn render(&mut self, panes: &[Pane], scale: f32) -> bool {
+    pub fn render(&mut self, panes: &[Pane], scale: f32, moving: bool) -> bool {
         if panes.is_empty() {
             self.hide();
             return false;
@@ -161,13 +164,17 @@ impl Lens {
                 }
             };
         }
-        let fresh = match self.capture.as_mut().map(|c| c.grab(&self.context)) {
+        // A moving outline can refract the most recent desktop texture directly.
+        // Reuse the blur pyramid during a short transition and refresh on landing.
+        let reuse = moving && self.prepared.is_some_and(|t| t.elapsed() < Duration::from_millis(220));
+        let fresh = match self.capture.as_mut().map(|c| if reuse { Ok(false) } else { c.grab(&self.context) }) {
             Some(Ok(fresh)) => fresh,
             Some(Err(e)) => {
                 // A mode change, UAC or another duplicator: drop it and reacquire.
                 log(&format!("lens: capture lost, reacquiring: {e}"));
                 self.noted = true;
                 self.capture = None;
+                self.prepared = None;
                 self.last_key = None;
                 return false;
             }
@@ -184,7 +191,7 @@ impl Lens {
             return false;
         }
         // A dirty key: any shape moved, any tint or scale changed.
-        let mut key: Vec<u64> = Vec::with_capacity(panes.len() * 10 + 1);
+        let mut key: Vec<u64> = Vec::with_capacity(panes.len() * 10 + 2);
         for pane in panes {
             let r = &pane.rect;
             key.extend([r.x.to_bits() as u64, r.y.to_bits() as u64, r.w.to_bits() as u64, r.h.to_bits() as u64, pane.radius.to_bits() as u64, pane.fade.to_bits() as u64]);
@@ -193,19 +200,24 @@ impl Lens {
             }
         }
         key.push(scale.to_bits() as u64);
+        key.push(moving as u64);
         let changed = self.last_key.as_deref() != Some(&key[..]) || !self.visible.get() || self.dirty.get();
         self.scale = scale;
         if !fresh && !changed {
             return false;
         }
         let Some(capture) = self.capture.as_ref() else { return false };
-        if let Err(e) = self.ps.prepare(&capture.mirror, (capture.frame_w, capture.frame_h)) {
-            if !self.noted {
-                log(&format!("lens: prepare failed: {e}"));
-                self.noted = true;
+        if fresh || self.prepared.is_none() {
+            if let Err(e) = self.ps.prepare(&capture.mirror, (capture.frame_w, capture.frame_h)) {
+                if !self.noted {
+                    log(&format!("lens: prepare failed: {e}"));
+                    self.noted = true;
+                }
+                self.prepared = None;
+                self.dirty.set(true);
+                return false;
             }
-            self.dirty.set(true);
-            return false;
+            self.prepared = Some(Instant::now());
         }
         let Ok(backbuffer) = self.presenter.backbuffer() else {
             if !self.noted {
@@ -218,13 +230,22 @@ impl Lens {
         self.ps.clear(&backbuffer);
         for pane in panes {
             let css_min = pane.rect.w.min(pane.rect.h) / scale;
-            let mut look = if css_min < 90.0 { Look::bar(pane.tint) } else { Look::liquid(pane.tint) };
+            // Blend the two rim widths as a panel contracts back into the bar.
+            // A hard switch at 90px made the last part of a large close pop.
+            let mut look = Look::bar(pane.tint);
+            look.moving = moving;
+            let blend = ((css_min - 60.0) / 60.0).clamp(0.0, 1.0);
+            look.bezel += (Look::liquid(pane.tint).bezel - look.bezel) * blend * blend * (3.0 - 2.0 * blend);
             look.fade = pane.fade.clamp(0.0, 1.0);
             let _ = self.ps.draw_shape(&backbuffer, self.buffer, (pane.rect.x, pane.rect.y, pane.rect.w, pane.rect.h), pane.radius, scale, &look);
         }
         self.ps.unbind();
         drop(backbuffer);
-        if let Err(e) = self.presenter.present() {
+        if let Err(e) = self.presenter.present(moving) {
+            if e.code() == DXGI_ERROR_WAS_STILL_DRAWING {
+                self.dirty.set(true);
+                return false;
+            }
             if !self.noted {
                 log(&format!("lens: present failed: {e}"));
                 self.noted = true;
@@ -365,9 +386,10 @@ impl Presenter {
         Ok(())
     }
 
-    fn present(&self) -> Result<(), String> {
-        self.attach()?;
-        unsafe { self.swapchain.Present(0, DXGI_PRESENT(0)) }.ok().map_err(|e| format!("Present failed: {e:?}"))
+    fn present(&self, moving: bool) -> windows::core::Result<()> {
+        self.attach().map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e))?;
+        let flags = if moving { DXGI_PRESENT_DO_NOT_WAIT } else { DXGI_PRESENT(0) };
+        unsafe { self.swapchain.Present(0, flags) }.ok()
     }
 }
 
