@@ -1195,6 +1195,8 @@ pub struct Surface {
     /// The ink voted for this pane's backdrop; `None` until the first vote or
     /// outside adaptive glass.
     pub ink: Option<InkTone>,
+    /// Keep a new picker hidden until its first backdrop sample, with a deadline for capture failures.
+    pub ink_deadline: Option<Instant>,
     /// The logical pane rect the current ink vote describes.
     ink_rect: Option<Rect>,
     /// A different ink waiting to hold long enough before replacing `ink`.
@@ -1229,6 +1231,7 @@ impl Surface {
             old: vec![],
             rect: r,
             ink: None,
+            ink_deadline: None,
             ink_rect: None,
             ink_pending: None,
             ink_changed: None,

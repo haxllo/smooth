@@ -820,7 +820,8 @@ impl App {
         for k in wanted.into_iter().filter(|k| !k.starts_with("wall:")) {
             // Remember that it is on its way, or it would be asked for with every repaint.
             if self.st.icons.borrow_mut().insert(k.clone(), None).is_none() {
-                let window = self.st.tasks.iter().find(|t| t.id == k).and_then(|t| t.windows.first().copied());
+                let id = crate::icons::app_id(&k);
+                let window = self.st.tasks.iter().find(|t| t.id == id).and_then(|t| t.windows.first().copied());
                 self.to.loader.load(k, window);
             }
         }
@@ -1955,7 +1956,7 @@ impl App {
                 let new = new.filter(|a| !first || matches!(st.icons.borrow().get(&a.id), Some(None)));
                 let other: Vec<String> = gone.chain(new).map(|a| a.id.clone()).collect();
                 if !other.is_empty() {
-                    st.icons.borrow_mut().retain(|k, _| !other.contains(k));
+                    st.icons.borrow_mut().retain(|k, _| !other.iter().any(|id| id == crate::icons::app_id(k)));
                     self.dirty |= topic::ICONS;
                 }
                 st.apps = v;
@@ -1972,7 +1973,7 @@ impl App {
             Msg::Uninstalled(_, name, Err(e)) => self.say(&pair(tr("That did not work"), name), &e),
             Msg::Uninstalled(id, name, Ok(())) => {
                 st.apps.retain(|a| a.id != id);
-                st.icons.borrow_mut().remove(&id);
+                st.icons.borrow_mut().retain(|k, _| crate::icons::app_id(k) != id);
                 let bar = st.pins().contains(&id).then(|| st.pins().to_vec());
                 if st.cfg.bar.start_pins.as_ref().is_some_and(|v| v.contains(&id)) || bar.is_some() {
                     self.set(|c| {

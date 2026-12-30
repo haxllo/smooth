@@ -82,7 +82,7 @@ pub fn run(args: &[String]) -> Result<()> {
         if let Some(path) = val("folder") {
             st.cfg.wallpaper.folder = path.into();
         }
-        if name == "widget-wallpaper" {
+        if name == "widget-wallpaper" || val("open") == Some("widget-wallpaper") {
             let files = os::wallpaper::choices(&st.cfg.wallpaper.folder);
             st.wall_unavailable = files.is_err();
             st.wallpapers = files.unwrap_or_default();

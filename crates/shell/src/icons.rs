@@ -9,6 +9,13 @@ pub static SIZE: AtomicI32 = AtomicI32::new(64);
 /// Are they seen on a light ground? Some apps have another picture for it.
 pub static LIGHT: AtomicBool = AtomicBool::new(false);
 
+// The plain key uses the system palette. Only packaged apps have alternate unplated art.
+// Both entries are invalidated together when LIGHT changes.
+pub const OPPOSITE: &str = "opposite:";
+pub fn app_id(key: &str) -> &str {
+    key.strip_prefix(OPPOSITE).unwrap_or(key)
+}
+
 /// Do full squares get round corners?
 pub static ROUND: AtomicBool = AtomicBool::new(false);
 
@@ -39,6 +46,8 @@ pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
     if key.starts_with("tray:") || key.is_empty() {
         return None;
     }
+    let light = LIGHT.load(Relaxed) ^ key.starts_with(OPPOSITE);
+    let key = app_id(key);
     let round = |p| if ROUND.load(Relaxed) { image::round_off(p) } else { p };
     let ext = std::path::Path::new(key).extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     // An icon chosen by the user.
@@ -47,6 +56,6 @@ pub fn load(key: &str, window: Option<isize>) -> Option<Pixels> {
     }
     // Without an icon in the program Windows would only give a blank one.
     let own = window.filter(|_| matches!(ext.as_str(), "exe" | "lnk") && !apps::has_icon(key)).and_then(wins::icon);
-    let app = || apps::icon(key, SIZE.load(Relaxed), LIGHT.load(Relaxed));
+    let app = || apps::icon(key, SIZE.load(Relaxed), light);
     own.or_else(app).or_else(|| apps::sender_icon(key)).or_else(|| window.and_then(wins::icon)).map(round)
 }

@@ -50,7 +50,9 @@ impl<'a, 'p> Flow<'_, 'a, 'p> {
             Island::Pill => pill_height(st, ctx.monitor),
             _ => H,
         };
-        Flow { ui, sh, c: st.pal, x: 0.0, h, down }
+        // Glass adapts each island to its own backdrop. Only measurement has no painted surface.
+        let c = ui.as_ref().map_or(st.pal, |ui| ui.c);
+        Flow { ui, sh, c, x: 0.0, h, down }
     }
     fn size(&self) -> (f32, f32) {
         if self.down {
@@ -1076,7 +1078,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
                 _ => String::new(),
             };
             let icon = place(r, icon, edge);
-            let draw = match st.app_icon(&t.id) {
+            let draw = match st.app_icon(&t.id, &c) {
                 Some(b) => Drawn::Icon(b, 1.0),
                 None => Drawn::Letter(name),
             };
@@ -1700,6 +1702,31 @@ pub fn code(ui: &mut Ui) {
 mod tests {
     fn plain() -> smooth_platform::util::SystemLook {
         smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None }
+    }
+    #[test]
+    fn dock_clock_uses_the_islands_adaptive_ink() {
+        use super::*;
+        use crate::ui::tests::{screen, Easel};
+        let easel = Easel::new();
+        let ctx = screen(1080.0);
+        let mut st = State::new(Default::default(), plain());
+        st.pal = Palette::glass(true, 0.6);
+        st.cfg.status.hidden = Symbol::ALL.to_vec();
+        st.cfg.status.date = DateShows::Off;
+        for edge in [Edge::Bottom, Edge::Left] {
+            st.cfg.bar.edge = edge;
+            for dark in [true, false] {
+                let (_, pixels) = easel.paint(&st, ctx, (180.0, 100.0), |ui| {
+                    ui.c = Palette::glass(dark, 0.6).with_glass_ink(1.0);
+                    draw(ui, Island::Status);
+                });
+                // The clock alone is painted on transparent BGRA. White ink has RGB equal to alpha.
+                let ink = pixels.chunks_exact(4).max_by_key(|p| p[3]).unwrap();
+                assert!(ink[3] > 100, "no visible clock for {edge:?}");
+                let expected = if dark { ink[3] } else { 0 };
+                assert!(ink[..3].iter().all(|v| v.abs_diff(expected) <= 2), "{edge:?}, dark={dark}, pixel={ink:?}");
+            }
+        }
     }
     #[test]
     fn show_desktop_is_a_button_without_a_panel() {

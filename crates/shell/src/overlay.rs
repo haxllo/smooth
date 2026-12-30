@@ -486,7 +486,8 @@ impl Overlay {
                 continue;
             }
             let target = px(s.rect, self.scale);
-            if (s.glass.visible() || s.glass.leaving()) && s.glass.fade(now) > 0.001 && target.w > 1.0 && target.h > 1.0 {
+            let visible = (s.glass.visible() || s.glass.leaving()) && s.glass.fade(now) > 0.001;
+            if (visible || s.ink_deadline.is_some()) && target.w > 1.0 && target.h > 1.0 {
                 active.push(i);
             }
         }
@@ -501,7 +502,7 @@ impl Overlay {
                 (px(s.rect, self.scale), views::radius(st, &s.what, (s.rect.w, s.rect.h)) * self.scale)
             })
             .collect();
-        let mut changed = false;
+        let mut changed = active.iter().any(|&i| list[i].ink_deadline.is_some_and(|end| now >= end));
         if let Ok(Some(tones)) = lens.poll_ink_probe(&ids, &targets) {
             for (&i, tone) in active.iter().zip(tones) {
                 let s = &mut *list[i];
@@ -536,7 +537,10 @@ impl Overlay {
             }
             let sh = s.glass.shape(now);
             let wash = s.palette(st).lens_wash();
-            panes.push(Pane { rect: sh.rect, radius: sh.radius, fade: s.glass.fade(now), tint: [wash.r, wash.g, wash.b, wash.a] });
+            // Sample the final rectangle even before starting the pop-in. Neither the default
+            // wash nor the default text colour should reach the screen for a single frame.
+            let fade = if s.ink_deadline.is_some() { 0.0 } else { s.glass.fade(now) };
+            panes.push(Pane { rect: sh.rect, radius: sh.radius, fade, tint: [wash.r, wash.g, wash.b, wash.a] });
         }
         let held: Vec<Option<InkTone>> = active.iter().map(|&i| list[i].held_ink()).collect();
         let drew = lens.render(&panes, self.scale);
@@ -930,6 +934,13 @@ impl Overlay {
             (&mut self.tip, tip, grow),
         ];
         for (slot, want, anchor) in slots {
+            // A picker can replace another popover in the same slot. Do not inherit its
+            // ink, its moving rectangle, or the old page fading out over the new one.
+            if want.as_ref().is_some_and(|p| p.what == What::Widget(Island::Wallpaper)) && slot.as_ref().is_some_and(|s| s.what != What::Widget(Island::Wallpaper)) {
+                if let Some(s) = slot.take() {
+                    self.panels.Children()?.Remove(&s.glass.root)?;
+                }
+            }
             match (slot.as_mut(), want) {
                 (Some(s), Some(p)) => {
                     let r = rect_of(&p);
@@ -951,7 +962,13 @@ impl Overlay {
                     let jump = matches!(p.what, What::Menu(_)) && s.what != p.what;
                     // From one app to the next the pointer is waiting for the pictures.
                     let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
-                    note(s.update(&scx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) }));
+                    let painted = s.update(&scx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) });
+                    if painted.is_ok() && s.ink_deadline.is_some_and(|end| !style.lens || p.what != What::Widget(Island::Wallpaper) || s.held_ink().is_some() || Instant::now() >= end) {
+                        let at = foot(r);
+                        note(s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), motion.popover()));
+                        s.ink_deadline = None;
+                    }
+                    note(painted);
                 }
                 (None, Some(p)) => {
                     let r = rect_of(&p);
@@ -995,7 +1012,7 @@ impl Overlay {
                         }
                         Ok(s)
                     };
-                    let s = match make() {
+                    let mut s = match make() {
                         Ok(s) => s,
                         Err(e) => {
                             note(Err(e));
@@ -1016,7 +1033,11 @@ impl Overlay {
                     };
                     // Alt+Tab has waited already, and somebody is waiting for it.
                     let time = if p.what == What::Switcher { motion.popover().mul_f32(0.4) } else { motion.popover() };
-                    note(s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), time));
+                    if self.style.lens && p.what == What::Widget(Island::Wallpaper) {
+                        s.ink_deadline = Some(Instant::now() + Duration::from_millis(80));
+                    } else {
+                        note(s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), time));
+                    }
                     *slot = Some(s);
                 }
                 (Some(_), None) => {
@@ -1836,7 +1857,7 @@ mod tests {
             for what in [What::Quick(Quick::Main), What::Weather] {
                 assert_eq!(grows_from(&st, &what), (!floating).then_some(Island::Status));
             }
-            for i in [Island::Memory, Island::Cpu, Island::Gpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime, Island::Wallpaper] {
+            for i in [Island::Memory, Island::Cpu, Island::Gpu, Island::Disk, Island::Network, Island::Ai, Island::Github, Island::ScreenTime] {
                 assert_eq!(grows_from(&st, &What::Widget(i)), (!floating).then_some(i), "{i:?}");
             }
             assert_eq!(grows_from(&st, &What::Widget(Island::Apps)), None);
@@ -1846,6 +1867,26 @@ mod tests {
         for edge in [Edge::Left, Edge::Right] {
             st.cfg.bar.edge = edge;
             assert_eq!([What::Home, What::Quick(Quick::Main), What::Widget(Island::Cpu)].map(|w| grows_from(&st, &w)), [None; 3]);
+        }
+    }
+    #[test]
+    fn wallpaper_always_opens_centred_without_expanding_the_bar() {
+        let sh = Gfx::fonts().unwrap();
+        let mut st = crate::ui::tests::state();
+        let mut ctx = crate::ui::tests::screen(1080.0);
+        st.cfg.bar.order = vec![Island::Wallpaper, Island::Pill, Island::Status];
+        let panel = Panel { what: What::Widget(Island::Wallpaper), monitor: ctx.monitor, from: rect(20.0, 30.0, 40.0, 40.0) };
+        for edge in Edge::ALL {
+            st.cfg.bar.edge = *edge;
+            for floating in [false, true] {
+                st.cfg.bar.floating_panels = floating;
+                let before = arrange(&st, &sh, &mut ctx, None, None);
+                assert_eq!(panel_owner(&panel.what), None, "no animation from the wallpaper button");
+                assert_eq!(grows_from(&st, &panel.what), None);
+                assert_eq!(arrange(&st, &sh, &mut ctx, Some(&panel), None), before);
+                let r = place_of(&st, &sh, ctx, &panel, None);
+                assert!((edge.turn(r.center_point()).0 - edge.turn((ctx.w, ctx.h)).0 / 2.0).abs() < 1.0);
+            }
         }
     }
     #[test]

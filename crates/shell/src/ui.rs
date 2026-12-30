@@ -546,7 +546,7 @@ impl<'a, 'p> Ui<'a, 'p> {
         }
         let (k, b) = match i {
             IconRef::Glyph(gl) => return self.p.icon(*gl, r, r.h * 0.56, self.c.text),
-            IconRef::App(k) => (k, self.st.app_icon(k)),
+            IconRef::App(k) => (k, self.st.app_icon(k, &self.c)),
             IconRef::File(k) => (k, self.st.icon(k)),
         };
         match b {
@@ -675,7 +675,10 @@ pub mod tests {
             let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
             Self { gfx: smooth_compose::Gfx::new().unwrap(), _queue }
         }
-        pub fn draw(&self, st: &State, ctx: Ctx, (w, h): (f32, f32), view: impl FnOnce(&mut Ui)) -> Out {
+        pub fn draw(&self, st: &State, ctx: Ctx, size: (f32, f32), view: impl FnOnce(&mut Ui)) -> Out {
+            self.paint(st, ctx, size, view).0
+        }
+        pub fn paint(&self, st: &State, ctx: Ctx, (w, h): (f32, f32), view: impl FnOnce(&mut Ui)) -> (Out, Vec<u8>) {
             let mut out = Out::default();
             let paint = |p: &mut Painter| {
                 p.inner(rect(0.0, 0.0, w, h), |p| {
@@ -684,8 +687,8 @@ pub mod tests {
                     out = ui.done();
                 })
             };
-            self.gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, paint).unwrap();
-            out
+            let pixels = self.gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, paint).unwrap();
+            (out, pixels)
         }
     }
     pub fn state() -> State {

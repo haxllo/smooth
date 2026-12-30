@@ -1157,8 +1157,18 @@ impl State {
         }
     }
     /// The picture for an app: the one chosen for it, or its own as long as that one is not there.
-    pub fn app_icon(&self, id: &str) -> Option<Rc<Bitmap>> {
-        self.cfg.bar.icons.get(id).and_then(|p| self.icon(p)).or_else(|| self.icon(id))
+    pub fn app_icon(&self, id: &str, palette: &Palette) -> Option<Rc<Bitmap>> {
+        if let Some(chosen) = self.cfg.bar.icons.get(id).and_then(|p| self.icon(p)) {
+            return Some(chosen);
+        }
+        let app = self.profile(id).map_or(id, |p| if p.icon.is_empty() { &p.app } else { &p.icon });
+        if !palette.glass || !app.contains('!') || app.contains('\\') {
+            return self.icon(id);
+        }
+        // Keep the last picture in place until the loader returns the other variant.
+        let other = format!("{}{app}", crate::icons::OPPOSITE);
+        let (wanted, fallback) = if palette.dark == self.pal.dark { (app, other.as_str()) } else { (other.as_str(), app) };
+        self.icon(wanted).or_else(|| self.icons.borrow().get(fallback).cloned().flatten())
     }
     /// The app behind a notification. Some programs send theirs under a name of their own.
     pub fn sender(&self, n: &os::notify::Note) -> String {
@@ -1582,12 +1592,36 @@ pub mod tests {
         st.cfg.bar.icons.insert("app".into(), "chosen.png".into());
         let (own, chosen) = (Bitmap::new(1, 1, vec![0; 4]), Bitmap::new(1, 1, vec![255; 4]));
         st.icons.borrow_mut().insert("app".into(), Some(own.clone()));
-        assert!(Rc::ptr_eq(&st.app_icon("app").unwrap(), &own));
+        assert!(Rc::ptr_eq(&st.app_icon("app", &st.pal).unwrap(), &own));
         assert!(st.wanted.borrow().contains("chosen.png"));
         for (file, seen) in [(None, &own), (Some(chosen.clone()), &chosen)] {
             st.icons.borrow_mut().insert("chosen.png".into(), file);
-            assert!(Rc::ptr_eq(&st.app_icon("app").unwrap(), seen));
+            assert!(Rc::ptr_eq(&st.app_icon("app", &st.pal).unwrap(), seen));
         }
+    }
+    #[test]
+    fn packaged_app_icons_follow_each_glass_pane_and_keep_user_overrides() {
+        let mut st = with(vec![]);
+        let id = "Package_xyz!App";
+        let other = format!("{}{id}", crate::icons::OPPOSITE);
+        let light = Palette::glass(false, 0.6);
+        let dark = Palette::glass(true, 0.6);
+        st.pal = light;
+        let black = Bitmap::new(1, 1, vec![0, 0, 0, 255]);
+        let white = Bitmap::new(1, 1, vec![255; 4]);
+        st.icons.borrow_mut().insert(id.into(), Some(black.clone()));
+        assert!(Rc::ptr_eq(&st.app_icon(id, &dark).unwrap(), &black), "no placeholder during a load");
+        assert!(st.wanted.borrow().contains(&other));
+        assert_eq!(crate::icons::app_id(&other), id);
+        st.icons.borrow_mut().insert(other, Some(white.clone()));
+        for palette in [dark, light, dark] {
+            let expected = if palette.dark { &white } else { &black };
+            assert!(Rc::ptr_eq(&st.app_icon(id, &palette).unwrap(), expected));
+        }
+        assert_eq!(st.icons.borrow().len(), 2);
+        st.cfg.bar.icons.insert(id.into(), "own.png".into());
+        st.icons.borrow_mut().insert("own.png".into(), Some(black.clone()));
+        assert!(Rc::ptr_eq(&st.app_icon(id, &dark).unwrap(), &black));
     }
     #[test]
     fn a_program_is_not_taken_for_an_app_without_one() {
