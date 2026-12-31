@@ -39,6 +39,14 @@ fn snapshot() -> Vec<Hit> {
     Vec::new()
 }
 
+/// Is the first walk still running? (Started, not landed yet.)
+pub fn indexing() -> bool {
+    if STARTED.get().is_none() {
+        return false;
+    }
+    cell().lock().is_ok_and(|g| g.is_none())
+}
+
 /// Word search over the built index (see `snapshot` for readiness).
 pub fn indexed(query: &str, max: usize) -> Vec<Hit> {
     search_in(&snapshot(), query, max)

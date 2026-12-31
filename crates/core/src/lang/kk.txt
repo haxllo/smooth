@@ -969,3 +969,4 @@ Choose a local video or image for this display = Осы экран үшін құ
 Pause wallpaper = Тұсқағазды кідірту
 Windows wallpaper = Windows тұсқағазы
 Restore = Қалпына келтіру
+Indexing files… = Indexing files…

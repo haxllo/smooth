@@ -971,3 +971,4 @@ Choose a local video or image for this display = Изберете местен �
 Pause wallpaper = Пауза на тапета
 Windows wallpaper = Тапет на Windows
 Restore = Възстановяване
+Indexing files… = Indexing files…

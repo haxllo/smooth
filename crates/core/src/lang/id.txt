@@ -967,3 +967,4 @@ Choose a local video or image for this display = Pilih video atau gambar lokal u
 Pause wallpaper = Jeda wallpaper
 Windows wallpaper = Wallpaper Windows
 Restore = Pulihkan
+Indexing files… = Indexing files…

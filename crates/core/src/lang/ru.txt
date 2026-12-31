@@ -965,3 +965,4 @@ Choose a local video or image for this display = Выберите локальн
 Pause wallpaper = Приостановить обои
 Windows wallpaper = Обои Windows
 Restore = Восстановить
+Indexing files… = Indexing files…

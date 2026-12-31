@@ -970,3 +970,4 @@ Choose a local video or image for this display = Vyberte lokálne video alebo ob
 Pause wallpaper = Pozastaviť tapetu
 Windows wallpaper = Tapeta systému Windows
 Restore = Obnoviť
+Indexing files… = Indexing files…

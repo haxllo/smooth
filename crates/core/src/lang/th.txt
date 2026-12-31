@@ -969,3 +969,4 @@ Choose a local video or image for this display = เลือกวิดีโ�
 Pause wallpaper = หยุดวอลเปเปอร์ชั่วคราว
 Windows wallpaper = วอลเปเปอร์ Windows
 Restore = คืนค่า
+Indexing files… = Indexing files…

@@ -968,3 +968,4 @@ Choose a local video or image for this display = Bu ekran için yerel bir video 
 Pause wallpaper = Duvar kağıdını duraklat
 Windows wallpaper = Windows duvar kağıdı
 Restore = Geri yükle
+Indexing files… = Indexing files…

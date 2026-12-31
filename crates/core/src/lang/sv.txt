@@ -968,3 +968,4 @@ Choose a local video or image for this display = Välj en lokal video eller bild
 Pause wallpaper = Pausa bakgrund
 Windows wallpaper = Windows-bakgrund
 Restore = Återställ
+Indexing files… = Indexing files…

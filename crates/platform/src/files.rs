@@ -2,7 +2,7 @@
 mod everything;
 mod nexindex;
 pub use everything::search as everything;
-pub use nexindex::indexed;
+pub use nexindex::{indexed, indexing};
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;

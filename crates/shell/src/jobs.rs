@@ -477,7 +477,16 @@ pub fn files(link: &Link, query: String, everything: bool, nexindex: bool) {
             return;
         }
         if nexindex {
-            let hits = os::files::indexed(&find_q, MAX);
+            // The first walk takes a while; wait for it (bounded) so the
+            // answer that lands is from the index, not the fallback.
+            let mut hits = os::files::indexed(&find_q, MAX);
+            for _ in 0..120 {
+                if !hits.is_empty() || !current() || !os::files::indexing() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                hits = os::files::indexed(&find_q, MAX);
+            }
             if !hits.is_empty() && current() {
                 link.send(Msg::Files(query, hits));
                 return;

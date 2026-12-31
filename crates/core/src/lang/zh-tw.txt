@@ -967,3 +967,4 @@ Choose a local video or image for this display = 為此顯示器選擇本機影�
 Pause wallpaper = 暫停桌布
 Windows wallpaper = Windows 桌布
 Restore = 還原
+Indexing files… = Indexing files…

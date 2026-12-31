@@ -970,3 +970,4 @@ Choose a local video or image for this display = Pasirinkite vaizdo įrašą arb
 Pause wallpaper = Pristabdyti foną
 Windows wallpaper = „Windows“ fonas
 Restore = Atkurti
+Indexing files… = Indexing files…

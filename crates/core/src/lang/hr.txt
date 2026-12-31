@@ -971,3 +971,4 @@ Choose a local video or image for this display = Odaberi lokalni videozapis ili 
 Pause wallpaper = Pauziraj pozadinu
 Windows wallpaper = Pozadina sustava Windows
 Restore = Vrati
+Indexing files… = Indexing files…

@@ -969,3 +969,4 @@ Choose a local video or image for this display = Kies een lokale video of afbeel
 Pause wallpaper = Wallpaper pauzeren
 Windows wallpaper = Windows-wallpaper
 Restore = Herstellen
+Indexing files… = Indexing files…

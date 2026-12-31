@@ -969,3 +969,4 @@ Choose a local video or image for this display = Velg en lokal video eller et bi
 Pause wallpaper = Sett bakgrunnen på pause
 Windows wallpaper = Windows-bakgrunn
 Restore = Gjenopprett
+Indexing files… = Indexing files…

@@ -970,3 +970,4 @@ Choose a local video or image for this display = Šim ekrānam izvēlieties ier�
 Pause wallpaper = Pauzēt fonu
 Windows wallpaper = Windows fona attēls
 Restore = Atjaunot
+Indexing files… = Indexing files…

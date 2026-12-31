@@ -969,3 +969,4 @@ Choose a local video or image for this display = Виберіть відео а�
 Pause wallpaper = Призупинити шпалери
 Windows wallpaper = Шпалери Windows
 Restore = Відновити
+Indexing files… = Indexing files…

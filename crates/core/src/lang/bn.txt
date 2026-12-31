@@ -967,3 +967,4 @@ Choose a local video or image for this display = এই পর্দার জ�
 Pause wallpaper = ওয়ালপেপার থামাও
 Windows wallpaper = Windows-এর ওয়ালপেপার
 Restore = ফিরিয়ে আনো
+Indexing files… = Indexing files…

@@ -966,3 +966,4 @@ Choose a local video or image for this display = 이 디스플레이용 로컬 �
 Pause wallpaper = 배경 일시 중지
 Windows wallpaper = Windows 배경
 Restore = 복원
+Indexing files… = Indexing files…

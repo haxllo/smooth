@@ -966,3 +966,4 @@ Choose a local video or image for this display = Alege un videoclip sau o imagin
 Pause wallpaper = Pune fundalul pe pauză
 Windows wallpaper = Fundal Windows
 Restore = Restabilește
+Indexing files… = Indexing files…

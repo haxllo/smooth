@@ -964,3 +964,4 @@ Choose a local video or image for this display = Lokales Video oder Bild für di
 Pause wallpaper = Hintergrund pausieren
 Windows wallpaper = Windows-Hintergrund
 Restore = Wiederherstellen
+Indexing files… = Indexing files…

@@ -967,3 +967,4 @@ Choose a local video or image for this display = このディスプレイ用の�
 Pause wallpaper = 壁紙を一時停止
 Windows wallpaper = Windows の壁紙
 Restore = 復元
+Indexing files… = Indexing files…

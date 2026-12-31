@@ -968,3 +968,4 @@ Choose a local video or image for this display = Vælg en lokal video eller et b
 Pause wallpaper = Sæt baggrund på pause
 Windows wallpaper = Windows-baggrund
 Restore = Gendan
+Indexing files… = Indexing files…

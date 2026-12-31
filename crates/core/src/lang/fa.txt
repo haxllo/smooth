@@ -973,3 +973,4 @@ Choose a local video or image for this display = برای این نمایشگر 
 Pause wallpaper = مکث تصویر زمینه
 Windows wallpaper = تصویر زمینهٔ ویندوز
 Restore = بازیابی
+Indexing files… = Indexing files…

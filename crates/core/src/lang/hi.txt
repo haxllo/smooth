@@ -964,3 +964,4 @@ Choose a local video or image for this display = इस स्क्रीन �
 Pause wallpaper = वॉलपेपर रोकें
 Windows wallpaper = Windows वॉलपेपर
 Restore = बहाल करें
+Indexing files… = Indexing files…

@@ -437,9 +437,18 @@ fn results(ui: &mut Ui, mut a: Rect) {
     a.cut_bottom(12.0);
     let mut side = a.cut_right(a.w * 0.4);
     a.cut_right(14.0);
+    let indexing = st.cfg.search.nexindex && smooth_platform::files::indexing();
     if st.results.is_empty() {
-        ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
+        if indexing {
+            ui.empty(a, g::SEARCH, tr("Indexing files…"), st.draft(Field::Search));
+        } else {
+            ui.empty(a, g::SEARCH, tr("Nothing found"), st.draft(Field::Search));
+        }
         return;
+    }
+    if indexing {
+        let r = a.cut_top(18.0);
+        ui.text(tr("Indexing files…"), r, 11.5, 400, c.faint);
     }
     for (i, h) in st.results.iter().take(ROWS).enumerate() {
         let r = a.cut_top(ROW);

@@ -969,3 +969,4 @@ Choose a local video or image for this display = Chọn video hoặc hình ảnh
 Pause wallpaper = Tạm dừng hình nền
 Windows wallpaper = Hình nền Windows
 Restore = Khôi phục
+Indexing files… = Indexing files…

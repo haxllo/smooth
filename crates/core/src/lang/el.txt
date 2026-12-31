@@ -968,3 +968,4 @@ Choose a local video or image for this display = Επιλέξτε ένα τοπ�
 Pause wallpaper = Παύση ταπετσαρίας
 Windows wallpaper = Ταπετσαρία των Windows
 Restore = Επαναφορά
+Indexing files… = Indexing files…

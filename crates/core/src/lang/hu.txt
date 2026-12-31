@@ -965,3 +965,4 @@ Choose a local video or image for this display = Válassz helyi videót vagy ké
 Pause wallpaper = Háttérkép szüneteltetése
 Windows wallpaper = Windows háttérkép
 Restore = Visszaállítás
+Indexing files… = Indexing files…

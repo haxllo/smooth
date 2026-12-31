@@ -971,3 +971,4 @@ Choose a local video or image for this display = Elige un vídeo o una imagen lo
 Pause wallpaper = Pausar fondo
 Windows wallpaper = Fondo de Windows
 Restore = Restaurar
+Indexing files… = Indexing files…

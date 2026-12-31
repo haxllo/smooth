@@ -969,3 +969,4 @@ Choose a local video or image for this display = Valitse tälle näytölle video
 Pause wallpaper = Keskeytä taustakuva
 Windows wallpaper = Windowsin taustakuva
 Restore = Palauta
+Indexing files… = Indexing files…

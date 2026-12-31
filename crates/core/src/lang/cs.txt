@@ -964,3 +964,4 @@ Choose a local video or image for this display = Vyberte místní video nebo obr
 Pause wallpaper = Pozastavit tapetu
 Windows wallpaper = Tapeta Windows
 Restore = Obnovit
+Indexing files… = Indexing files…

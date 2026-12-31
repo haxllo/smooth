@@ -963,3 +963,4 @@ Choose a local video or image for this display = Wybierz lokalne wideo lub obraz
 Pause wallpaper = Wstrzymaj tapetę
 Windows wallpaper = Tapeta Windows
 Restore = Przywróć
+Indexing files… = Indexing files…

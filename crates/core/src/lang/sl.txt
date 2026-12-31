@@ -970,3 +970,4 @@ Choose a local video or image for this display = Izberi lokalni videoposnetek al
 Pause wallpaper = Začasno ustavi ozadje
 Windows wallpaper = Ozadje sistema Windows
 Restore = Obnovi
+Indexing files… = Indexing files…

@@ -972,3 +972,4 @@ Choose a local video or image for this display = Tria un vídeo o una imatge loc
 Pause wallpaper = Posa el fons en pausa
 Windows wallpaper = Fons del Windows
 Restore = Restaura
+Indexing files… = Indexing files…

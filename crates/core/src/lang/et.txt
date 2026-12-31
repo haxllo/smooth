@@ -968,3 +968,4 @@ Choose a local video or image for this display = Vali sellele ekraanile seadmest
 Pause wallpaper = Peata taustpilt
 Windows wallpaper = Windowsi taustpilt
 Restore = Taasta
+Indexing files… = Indexing files…

@@ -963,3 +963,4 @@ Choose a local video or image for this display = Scegli un video o un'immagine l
 Pause wallpaper = Metti in pausa lo sfondo
 Windows wallpaper = Sfondo di Windows
 Restore = Ripristina
+Indexing files… = Indexing files…

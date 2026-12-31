@@ -973,3 +973,4 @@ Choose a local video or image for this display = اختر فيديو أو صور
 Pause wallpaper = إيقاف الخلفية مؤقتًا
 Windows wallpaper = خلفية Windows
 Restore = استعادة
+Indexing files… = Indexing files…
