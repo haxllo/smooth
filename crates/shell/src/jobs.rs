@@ -465,20 +465,23 @@ pub fn files(link: &Link, query: String, everything: bool) {
     let turn = QUERY.fetch_add(1, SeqCst) + 1;
     thread("files", move || {
         const MAX: usize = 8;
+        // Nex operators ride along in the query; the index hears only words.
+        let parsed = smooth_core::nexsearch::Parsed::parse(&query);
+        let find_q = if parsed.free_text.is_empty() { query.clone() } else { parsed.free_text.clone() };
         // Something else may be typed in the meantime.
         let current = || QUERY.load(SeqCst) == turn;
-        if let Some(hits) = everything.then(|| os::files::everything(&query, MAX)).flatten() {
+        if let Some(hits) = everything.then(|| os::files::everything(&find_q, MAX)).flatten() {
             if current() {
                 link.send(Msg::Files(query, hits));
             }
             return;
         }
-        let mut hits = os::files::search(&query, MAX).unwrap_or_default();
+        let mut hits = os::files::search(&find_q, MAX).unwrap_or_default();
         if current() {
             link.send(Msg::Files(query.clone(), hits.clone()));
         }
         if hits.len() < MAX && current() {
-            let more = os::files::elsewhere(&query, MAX - hits.len());
+            let more = os::files::elsewhere(&find_q, MAX - hits.len());
             if !more.is_empty() && current() {
                 hits.extend(more);
                 link.send(Msg::Files(query, hits));

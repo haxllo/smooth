@@ -134,16 +134,27 @@ pub fn file_hit(f: &smooth_platform::files::Hit) -> Hit {
     h
 }
 
+/// Does a file hit survive the query's Nex operators (mode/ext/NOT/OR)?
+pub fn file_accepts(query: &str, f: &smooth_platform::files::Hit) -> bool {
+    smooth_core::nexsearch::Parsed::parse(query).accepts_file(&f.name, &f.path, f.folder)
+}
+
 /// Everything that can be answered at once. Files arrive later, from `file_hit`.
 pub fn results(st: &State, query: &str) -> Vec<Hit> {
-    let q = query.trim();
-    if q.is_empty() {
+    // Nex query operators (see smooth_core::nexsearch): mode words restrict
+    // what may answer, the words left are what is scored and searched for.
+    let parsed = smooth_core::nexsearch::Parsed::parse(query);
+    let free = parsed.free_text.clone();
+    let q = free.as_str();
+    use smooth_core::nexsearch::Mode;
+    if q.is_empty() && parsed.mode == Mode::All {
         return vec![];
     }
     let mut v = vec![];
     let comma = smooth_platform::util::decimal_comma();
     // `2027-02-01 - 2026-12-24` would also be a calculation.
-    let days = quickadd::sum(q, smooth_core::date::Date::of(st.now));
+    let all = parsed.mode == Mode::All;
+    let days = if all { quickadd::sum(q, smooth_core::date::Date::of(st.now)) } else { None };
     if let Some(sum) = days {
         let (title, sub, copy) = match sum {
             quickadd::Sum::Day(d) => (smooth_core::i18n::capital(&st.long_date(d)), d.key(), d.key()),
@@ -155,10 +166,12 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         v.push(hit(&s, q, IconRef::Glyph(g::CALC), tr("Result"), Act::Copy(s.replace(' ', "")), 1000));
     }
     let words: Vec<&str> = q.split_whitespace().collect();
-    if let Some(s) = quickadd::timer(q) {
+    let timer = if all { quickadd::timer(q) } else { None };
+    if let Some(s) = timer {
         v.push(hit(&format!("{} {}", tr("Timer"), smooth_core::i18n::exact(s)), "", IconRef::Glyph(g::TIMER), tr("Command"), Act::Timer(s), 990));
     }
-    if let Some((name, url)) = search::shortcut(q) {
+    let web_shortcut = if all { search::shortcut(q) } else { None };
+    if let Some((name, url)) = web_shortcut {
         v.push(hit(&pair(name, words[1..].join(" ")), "", IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 950));
     }
     let other = search::other_layout(q);
@@ -168,7 +181,15 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     let habits = st.habits.lifts(q);
     let habit = |what: &str| habits.get(what).copied().unwrap_or(0);
     for a in &st.apps {
-        if let Some(s) = score(&a.name).max(search::program_score(q, &a.target)) {
+        if matches!(parsed.mode, Mode::Files | Mode::Folders | Mode::Commands) {
+            break;
+        }
+        let found = if q.is_empty() {
+            Some(50)
+        } else {
+            score(&a.name).max(search::program_score(q, &a.target))
+        };
+        if let Some(s) = found {
             // Something already open or pinned is more likely to be meant.
             let known = st.tasks.iter().any(|t| t.id == a.id) as i32 * 25;
             v.push(app_hit(st, a, s + known + habit(&a.id)));
@@ -195,6 +216,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         ("Weather", g::SUN, Act::Open(What::Weather)),
     ];
     for (name, glyph, act) in commands {
+        if matches!(parsed.mode, Mode::Apps | Mode::Files | Mode::Folders) {
+            break;
+        }
         if name == "Weather" && st.weather.is_none() || name == "Hibernate" && !st.can_hibernate {
             continue;
         }
@@ -207,6 +231,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
     // "Windows recovery" is the page "Recovery", while "Windows Update" has it in its name.
     let bare = q.get(..8).filter(|w| w.eq_ignore_ascii_case("windows ")).map(|w| q[w.len()..].trim_start());
     for (name, also, url, glyph) in PAGES {
+        if !all {
+            break;
+        }
         let tool = !url.contains(':');
         let found = |q: &str| {
             // Exactly, and more than letters here and there: there are many of them.
@@ -224,6 +251,9 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
         v.push(hit(tr(name), sub, IconRef::Glyph(*glyph), kind, Act::Url(to), s - 45 + habit(url)));
     }
     for w in &st.wins {
+        if !all {
+            break;
+        }
         if q.chars().count() >= 3 {
             if let Some(s) = search::score_exact(q, &w.title).max(mistaken(&w.title)).filter(|s| *s > 100) {
                 let id = st.owner.get(&w.hwnd).cloned().unwrap_or_default();
@@ -231,11 +261,19 @@ pub fn results(st: &State, query: &str) -> Vec<Hit> {
             }
         }
     }
-    if let Some(u) = search::as_url(q) {
-        v.push(hit(q, tr("Open in the browser"), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(u), 940));
+    if all {
+        if let Some(u) = search::as_url(q) {
+            v.push(hit(q, tr("Open in the browser"), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(u), 940));
+        }
+        let (name, url) = st.cfg.search.web(q);
+        v.push(hit(q, &tr("Search with {}").replace("{}", name), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 40));
     }
-    let (name, url) = st.cfg.search.web(q);
-    v.push(hit(q, &tr("Search with {}").replace("{}", name), IconRef::Glyph(g::GLOBE), tr("Web"), Act::Url(url), 40));
+    if !parsed.excludes.is_empty() {
+        v.retain(|h| {
+            let hay = search::plain(&format!("{} {}", h.title, h.sub));
+            parsed.excludes.iter().all(|w| !hay.contains(w.as_str()))
+        });
+    }
     sort(&mut v);
     v
 }
@@ -450,6 +488,49 @@ mod tests {
         assert!([at, "App settings"].iter().all(|t| what(&st, "Notion_x!App").contains(t)));
         assert!(what(&st, r"D:\tool.exe").contains(&at));
     }
+    #[test]
+    fn nex_mode_words_restrict_what_answers() {
+        let st = state();
+        // Apps only: every hit launches an app.
+        let apps = results(&st, "@apps not");
+        assert!(!apps.is_empty());
+        assert!(apps.iter().all(|h| matches!(h.act, Act::Launch(_))), "{:?}", apps.iter().map(|h| &h.title).collect::<Vec<_>>());
+        // Bare @apps lists the apps.
+        let all_apps = results(&st, "@apps");
+        assert_eq!(all_apps.len(), 4, "{:?}", all_apps.iter().map(|h| &h.title).collect::<Vec<_>>());
+        // Command mode finds the session, nothing launches.
+        let cmds = results(&st, ">shut");
+        assert!(cmds.iter().any(|h| matches!(h.act, Act::Session(_))), "{:?}", cmds.iter().map(|h| &h.title).collect::<Vec<_>>());
+        assert!(!cmds.iter().any(|h| matches!(h.act, Act::Launch(_))));
+        // Files mode answers nothing synchronously; files arrive later.
+        assert!(results(&st, "@files notep").is_empty());
+    }
+
+    #[test]
+    fn nex_excludes_remove_the_named_hits() {
+        let st = state();
+        let hits = results(&st, "not NOT notion");
+        assert!(hits.iter().any(|h| h.title == "Notepad"), "{:?}", hits.iter().map(|h| &h.title).collect::<Vec<_>>());
+        assert!(!hits.iter().any(|h| h.title == "Notion"));
+        let hits = results(&st, "not -pad");
+        assert!(!hits.iter().any(|h| h.title == "Notepad"));
+    }
+
+    #[test]
+    fn nex_ext_and_folder_modes_filter_file_hits() {
+        let md = smooth_platform::files::Hit { name: "notes.md".into(), path: r"C:\x\notes.md".into(), folder: false };
+        let txt = smooth_platform::files::Hit { name: "notes.txt".into(), path: r"C:\x\notes.txt".into(), folder: false };
+        let dir = smooth_platform::files::Hit { name: "notes".into(), path: r"C:\x\notes".into(), folder: true };
+        assert!(file_accepts("ext:md notes", &md));
+        assert!(!file_accepts("ext:md notes", &txt));
+        assert!(!file_accepts("ext:md notes", &dir));
+        assert!(file_accepts("@folders notes", &dir));
+        assert!(!file_accepts("@folders notes", &md));
+        assert!(file_accepts("@files notes", &md));
+        assert!(!file_accepts("@apps notes", &md));
+        assert!(!file_accepts("notes NOT md", &smooth_platform::files::Hit { name: "notes md.md".into(), path: r"C:\x\notes md.md".into(), folder: false }));
+    }
+
     /// Reads the sources, so that no text of the interface is forgotten.
     #[test]
     fn everything_has_a_translation() {
