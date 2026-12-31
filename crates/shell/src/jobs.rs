@@ -460,7 +460,7 @@ pub fn wallpapers(link: &Link, request: u64, folder: String, active: String, poi
 
 static QUERY: AtomicU64 = AtomicU64::new(0);
 /// `everything`: ask the program of that name first, if it runs.
-pub fn files(link: &Link, query: String, everything: bool) {
+pub fn files(link: &Link, query: String, everything: bool, nexindex: bool) {
     let link = link.clone();
     let turn = QUERY.fetch_add(1, SeqCst) + 1;
     thread("files", move || {
@@ -475,6 +475,13 @@ pub fn files(link: &Link, query: String, everything: bool) {
                 link.send(Msg::Files(query, hits));
             }
             return;
+        }
+        if nexindex {
+            let hits = os::files::indexed(&find_q, MAX);
+            if !hits.is_empty() && current() {
+                link.send(Msg::Files(query, hits));
+                return;
+            }
         }
         let mut hits = os::files::search(&find_q, MAX).unwrap_or_default();
         if current() {

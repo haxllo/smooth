@@ -13,13 +13,16 @@ not touched; work happens on this branch.
    `mode:`, `ext:`/`extension:`, `NOT`/`-term`, `OR` groups, `>` command
    mode, quoted phrases. `modified:`/`created:` parse but do not filter
    yet (Smooth file hits carry no dates).
-2. **Indexed file backend**: Nex indexes configured roots itself
-   (Tantivy + NTFS MFT discovery) instead of relying on Windows Search /
-   Everything. Next slice: platform file provider behind
-   `smooth_platform::files`, fed by a Nex-style indexer.
-3. **Ranking**: Nex frecency/usage signals beyond Smooth habits.
-4. **Launcher results surface**: Nex result rows/actions (open path,
-   copy path, run admin, uninstall) mapped onto Smooth `Hit`/`Act`.
+2. **Indexed file backend** (`smooth_platform::files::indexed`, gated by
+   `search.nexindex`, default off): walks the home folder in the
+   background (skips program folders), answers word searches from
+   memory. Windows Search and Everything stay the fallbacks when it is
+   off or has nothing. Nex's Tantivy/MFT stack is not ported in this
+   slice — walk first, measure, then decide.
+3. **Ranking**: Nex frecency (launch count/recency) beyond Smooth habits.
+4. **Dropped**: Nex result rows/actions are *not* ported. Smooth's
+   result actions (pin, run as admin, reveal, uninstall) are better
+   integrated here; keep them.
 
 ## Limits of the merge
 

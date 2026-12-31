@@ -1,6 +1,8 @@
 //! Finding files through an index that is there already. Nothing is indexed here.
 mod everything;
+mod nexindex;
 pub use everything::search as everything;
+pub use nexindex::indexed;
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::sync::Arc;

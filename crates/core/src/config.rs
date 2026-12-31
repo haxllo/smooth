@@ -1004,6 +1004,9 @@ pub struct SearchCfg {
     pub files: bool,
     /// Ask the program Everything for them while it is running.
     pub everything: bool,
+    /// Find files in an index Smooth walks itself (the Nex way), without
+    /// Windows Search or Everything. Off until the walk has landed.
+    pub nexindex: bool,
     /// The Windows key and the button open the Start menu of Windows.
     pub windows_start: bool,
     pub start_at: StartAt,
@@ -1277,6 +1280,7 @@ impl Default for SearchCfg {
             own: String::new(),
             files: true,
             everything: false,
+            nexindex: false,
             windows_start: false,
             start_at: StartAt::Pill,
             start_size: StartSize::Normal,
