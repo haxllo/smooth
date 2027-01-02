@@ -2,6 +2,11 @@ name: release
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions: {}
 
@@ -11,14 +16,14 @@ env:
 jobs:
   # Everything that runs code of others, such as the build scripts of libraries, happens here and may only read.
   build:
+    if: startsWith(github.ref, 'refs/tags/v')
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, file: smooth.exe }
-          - { os: windows-11-arm, file: smooth-arm64.exe }
+          - { os: windows-latest, arch: x86_64, file: smooth.exe }
+          - { os: windows-11-arm, arch: aarch64, file: smooth-arm64.exe }
     runs-on: ${{ matrix.os }}
-    # Nobody waits for a version because the one for ARM64 did not work out.
-    continue-on-error: ${{ matrix.file != 'smooth.exe' }}
     permissions:
       contents: read
     defaults:
@@ -34,7 +39,11 @@ jobs:
           grep -qx "version = \"$v\"" Cargo.toml
           awk -v v="$v" '/^## /{on = ($2 == v)} on && !/^## /' CHANGELOG.md > notes.md
           grep -q '[^[:space:]]' notes.md
-      - run: rustup update stable --no-self-update && rustup default stable
+      - name: Use the native Windows toolchain
+        run: |
+          rustup toolchain install stable-${{ matrix.arch }}-pc-windows-msvc --profile minimal --no-self-update
+          rustup default stable-${{ matrix.arch }}-pc-windows-msvc
+          rustc -vV | grep -q "host: ${{ matrix.arch }}-pc-windows-msvc"
       - run: cargo test --release --workspace --locked
       - run: cargo build --release --locked -p smooth-shell
       - name: It says what it should
@@ -73,14 +82,18 @@ jobs:
           pattern: release-*
           merge-multiple: true
           path: out
-      - run: cat smooth*.sha256 > SHA256SUMS.txt && sha256sum --check --strict SHA256SUMS.txt
+      - name: Verify both Windows builds before publication
+        run: |
+          test -s smooth.exe && test -s smooth-arm64.exe
+          cat smooth.exe.sha256 smooth-arm64.exe.sha256 > SHA256SUMS.txt
+          sha256sum --check --strict SHA256SUMS.txt
         working-directory: out
       - name: Attest build provenance
         uses: actions/attest@v4
         with:
           subject-path: out/smooth*.exe
       # Running copies look for the file with the name for their processor, and compare it with the sum GitHub keeps.
-      # When a build that failed is run again, the version is out already and only gets the missing file.
+      # A rerun can replace the complete pair of verified builds together.
       - id: release
         run: |
           if gh release view "$TAG" > /dev/null 2>&1; then
