@@ -434,8 +434,8 @@ fn asker(asked: isize, front: isize, own: impl Fn(isize) -> bool) -> Option<isiz
 }
 /// The window to ask as: the one that asked, if it is still ours, else whoever of ours is in front.
 unsafe fn owner() -> Option<HWND> {
-    let front = GetForegroundWindow().0 as isize;
-    asker(ASKER.load(Ordering::Acquire), front, |h| crate::wins::pid(h) == GetCurrentProcessId()).map(|h| HWND(h as _))
+    let front = id(GetForegroundWindow());
+    asker(ASKER.load(Ordering::Acquire), front, |h| crate::wins::pid(hwnd(h)) == GetCurrentProcessId()).map(hwnd)
 }
 pub fn run(target: &str, args: &str, admin: bool) -> bool {
     let dir = std::path::Path::new(target).parent().filter(|p| p.is_dir()).map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
