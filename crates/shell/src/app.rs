@@ -2531,7 +2531,10 @@ impl App {
         self.st.shortcut_busy = true;
         self.dirty |= topic::VIEW;
         self.shortcut_helper();
-        let (link, owner) = (self.link.clone(), self.host);
+        // The question about an administrator is asked from the window that is in front. Asked from the host, which is
+        // never shown, Windows takes it for the background and it waits minimized.
+        let owner = self.screen(self.st.monitor).map_or(self.host, |s| s.input);
+        let link = self.link.clone();
         util::thread("shortcut setup", move || {
             let r =
                 keys::elevated::task::request(owner, install).map(|()| install).map_err(
