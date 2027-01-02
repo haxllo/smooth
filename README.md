@@ -1,7 +1,10 @@
 <p align="center"><img src="docs/images/banner.webp" width="100%" alt="The bar over three wallpapers: its glass takes their colours while the pill shows music, a message and the volume"></p>
 <h1 align="center">Smooth</h1>
 <p align="center">A shell for Windows 11: a floating bar of glass islands, and one pill that grows into whatever you need.</p>
-<p align="center"><a href="https://github.com/fursonek/smooth/releases/latest">Download</a> · <a href="https://discord.gg/ypYdthMUR6">Discord</a> · <a href="CHANGELOG.md">What is new</a></p>
+<p align="center"><a href="https://github.com/haxllo/smooth/releases/latest">Download</a> · <a href="https://discord.gg/ypYdthMUR6">Discord</a> · <a href="CHANGELOG.md">What is new</a></p>
+
+This fork of [Smooth](https://github.com/fursonek/smooth) adds adaptive Glass, a wallpaper picker and a carousel for Alt+Tab.
+Starting with 0.7.2, this build checks [haxllo/smooth releases](https://github.com/haxllo/smooth/releases) for updates.
 
 ![Dark theme: quick settings, home panel and Start above the bar](docs/images/dark.jpg)
 
@@ -72,9 +75,10 @@ What you chose for the same letters before comes first. Pinned apps can be dragg
 Below them are all apps, as tiles or as a list with letters. Start opens out of the pill, at its button or in the middle of the screen, and the web is
 searched with the engine you like, or with an address of your own.
 
-**Alt+Tab** brings the selected window forward while its neighbours stay in view. Hold Alt and use Tab,
-Shift+Tab or the mouse wheel to move through the previews. Type to filter or press a number to jump.
-Hover over a preview to show its close button. Delete and Ctrl+W close one window. Ctrl+Delete closes the app’s listed windows.
+**Alt+Tab** shows a carousel of live windows. To see all your windows at once, choose **Grid** under
+**Settings → Apps and windows → Alt+Tab → Layout**. In the grid, Up and Down move between rows.
+Hold Alt and use Tab, Shift+Tab or the mouse wheel to move through the previews. Type to filter or press 1–9 to jump.
+Click × on a preview to close that window. Delete and Ctrl+W close the selected window. Ctrl+Delete closes the app’s listed windows.
 
 **On a touch screen** a tap is a click, a finger that rests opens the menu, and lists scroll with it and go on when they are pushed.
 Tapping a text field calls the keyboard of Windows, and the bar and its panels move above it.
@@ -176,15 +180,18 @@ Replacing a part of the system is only acceptable if it can never leave you with
 - A second, tiny process waits for the first. When Smooth quits, crashes or is killed, even together with its process tree, that one
   puts the taskbar back. After a crash it also starts Smooth again, unless it had been running for less than a minute.
 - Smooth runs without administrator rights. It leaves system files alone and does not inject code into other programs.
-- If Windows Start flashes or the Windows switcher appears over an administrator window, turn on
-  **Settings → Shortcuts → Win and Alt+Tab over administrator windows**. The helper follows your separate Start and switcher preferences.
-  Windows asks for approval when you turn it on and each time Smooth starts. Only the shortcut helper runs as administrator.
-  It quits when you turn the option off or exit Smooth. If you decline, Smooth keeps its usual shortcuts.
+- If Windows Start flashes or the Windows switcher appears over an administrator window, go to
+  **Settings → Shortcuts → Win and Alt+Tab over administrator windows** and click **Install**.
+  Approve the Windows prompt once from your own administrator account. This replaces the old per-launch prompt.
+  Setup puts a shortcut-only copy in Program Files and registers an on-demand **Smooth Shortcuts** task for your account.
+  It stores no password. Only the helper runs as administrator, and it exits with Smooth.
+  If you move Smooth or want to update the protected copy, choose **Remove** and install it again.
+  Removal also needs approval. Without the helper, Smooth keeps its usual shortcuts.
 - If all else fails: `smooth --restore`.
 
 ## Getting it
 
-Download `smooth.exe` from the [latest release](https://github.com/fursonek/smooth/releases/latest), or `smooth-arm64.exe` for a PC with
+Download `smooth.exe` from the [latest release](https://github.com/haxllo/smooth/releases/latest), or `smooth-arm64.exe` for a PC with
 an ARM processor. It is one file:
 
 ```
@@ -199,7 +206,7 @@ The file is not signed, so Windows may warn about it the first time. To build it
 Visual Studio C++ build tools, and run `cargo build --release`; the program is then in `target\release`.
 
 **If Microsoft Defender calls it a trojan**, first check that your file is the published one. In PowerShell, this should print the sum
-that the [release page](https://github.com/fursonek/smooth/releases) shows next to the file:
+that the [release page](https://github.com/haxllo/smooth/releases) shows next to the file:
 
 ```
 (Get-FileHash .\smooth.exe -Algorithm SHA256).Hash
@@ -209,8 +216,8 @@ If it differs, do not run the file. If it is the same, you have the published fi
 a [suspected false alarm](https://www.microsoft.com/wdsi/filesubmission), with the name Defender gave. Names that end in `!ml` come from
 machine learning and not from a known virus, but only Microsoft can take the detection back. Please leave Defender switched on.
 
-From 0.6.0 on, each release also carries a proof that GitHub built it from this source:
-`gh attestation verify smooth.exe -R fursonek/smooth`.
+To verify the GitHub build attestation for this fork, run
+`gh attestation verify smooth.exe -R haxllo/smooth`.
 
 `--quit` ends it, and `--uninstall` (or *Installed apps* in Windows) removes it, with everything it added elsewhere. Settings, to-dos and the rest live in
 `%LOCALAPPDATA%\Smooth`; `config.toml` can be edited by hand, and a change counts as soon as the file is saved. They are only deleted if you say so.
@@ -246,7 +253,7 @@ else talks to the network only once you switch it on:
 
 | | |
 |---|---|
-| New versions | nothing about you or your computer, to [GitHub](https://github.com/fursonek/smooth/releases) |
+| New versions | nothing about you or your computer, to [GitHub](https://github.com/haxllo/smooth/releases) |
 | Weather, and the air if you ask for it | what you type to find your town, then its coordinates (or those of where you are, to about a kilometre, if you choose that), to [Open-Meteo](https://open-meteo.com) |
 | GitHub activity | your public contributions page, once you enter a user name |
 | Calendars | the `.ics` addresses you add |

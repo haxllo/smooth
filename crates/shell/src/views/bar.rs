@@ -949,7 +949,7 @@ fn island(f: &mut Flow, st: &State, ctx: Ctx, i: Island) {
                 let preview = st.wall_monitor.filter(|m| *m == ui.ctx.monitor).and_then(|_| st.icon(&format!("wall:{}", cfg.path)));
                 match preview.as_ref().or_else(|| st.desktops.get(&ctx.monitor)) {
                     Some(b) => ui.p.image(b, r, r.h / 2.0, 1.0),
-                    None => ui.p.fill(r, r.h / 2.0, c.track),
+                    None => ui.highlight(r, r.h / 2.0, c.track),
                 }
             });
             f.gap(5.0);
@@ -1084,7 +1084,7 @@ fn apps(f: &mut Flow, st: &State, ctx: Ctx) {
             };
             ui.out.sprites.push(Sprite { key: key.clone(), r: icon, draw, badge, magnify: true });
             if alert {
-                ui.p.fill(cell(r, edge, 36.0, 34.0), 11.0, c.warn.alpha(0.22));
+                ui.highlight(cell(r, edge, 36.0, 34.0), 11.0, c.warn.alpha(0.22));
             }
             if let Some(p) = progress {
                 // The dot grows along a line below it, or next to it from the bottom up. It comes first, since each goes
@@ -1290,7 +1290,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                     // Along the straight part of the edge.
                     let a = ui.p.area();
                     let line = rect(a.h / 2.0, a.h - 4.5, a.w - a.h, 2.0);
-                    ui.p.fill(line, 1.0, c.track);
+                    ui.highlight(line, 1.0, c.track);
                     ui.p.fill(ui.fixed(rect(line.x, line.y, (line.w * (t.now() / t.duration) as f32).max(2.0), line.h), line), 1.0, music_color(st));
                 });
             }
@@ -1421,7 +1421,7 @@ fn says(f: &mut Flow, st: &State, ctx: Ctx, what: Pill, wide: f32) {
                         ui.p.stroke(r, SHOT_ROUND, 1.0, c.line);
                     }
                     // Its place, until it is there.
-                    _ => ui.p.fill(r, SHOT_ROUND, c.track),
+                    _ => ui.highlight(r, SHOT_ROUND, c.track),
                 }
             });
             f.gap(11.0);
@@ -1557,7 +1557,7 @@ fn brief(f: &mut Flow, st: &State, what: Pill) {
                 f.gap(5.0);
                 f.add(2.0, |ui, r| {
                     let r = r.center(26.0, 2.0);
-                    ui.p.fill(r, 1.0, c.track);
+                    ui.highlight(r, 1.0, c.track);
                     ui.p.fill(ui.fixed(rect(r.x, r.y, (r.w * (t.now() / t.duration) as f32).max(2.0), r.h), r), 1.0, music_color(st));
                 });
             }
@@ -1652,7 +1652,7 @@ fn level(f: &mut Flow, v: f32, wide: f32) {
     let room = wide - f.x - 29.0 - f.wide("100%", 13.0, 600).ceil();
     f.add(if room < 80.0 { 130.0 } else { room }, |ui, r| {
         let b = rect(r.x, r.cy() - 3.0, r.w, 6.0);
-        ui.p.fill(b, 3.0, c.track);
+        ui.highlight(b, 3.0, c.track);
         ui.p.fill(rect(b.x, b.y, (b.w * v).max(if v > 0.0 { 6.0 } else { 0.0 }), b.h), 3.0, c.accent);
     });
     f.gap(12.0);

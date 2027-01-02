@@ -442,6 +442,7 @@ fn keys_of(p: Page) -> &'static [&'static str] {
             "bar.badges",
             "bar.previews",
             "bar.peek",
+            "switcher.layout",
             "switcher.place",
             "switcher.by_click",
             "switcher.this_screen",
@@ -1006,6 +1007,7 @@ fn switcher(l: &mut List) {
         return;
     }
     l.section("Alt+Tab");
+    l.pick(tr("Layout"), "", picks!(cfg.switcher.layout, switcher.layout; tr("Carousel") => SwitcherLayout::Carousel, tr("Grid") => SwitcherLayout::Grid));
     l.pick(tr("Place on the screen"), "", picks!(cfg.switcher.place, switcher.place; tr("Middle") => SwitcherAt::Middle, tr("At the bar") => SwitcherAt::Bar));
     l.toggle(tr("Only windows of this screen"), tr("The one the pointer is on"), cfg.switcher.this_screen, |c| c.switcher.this_screen ^= true);
     l.toggle(tr("Choose only by click"), tr("Pointing at a window does not select it"), cfg.switcher.by_click, |c| c.switcher.by_click ^= true);
@@ -1187,10 +1189,22 @@ fn keys(l: &mut List) {
     l.section(tr("Taken over from Windows"));
     l.toggle(tr("Windows key"), tr("Start, Win+1–9, Win+A, Win+N, Win+B, Win+S, Win+X"), cfg.general.win_key, |c| c.general.win_key ^= true);
     l.toggle("Alt+Tab", tr("Live window switcher; type to filter, Del or Ctrl+W closes"), cfg.general.alt_tab, |c| c.general.alt_tab ^= true);
-    if cfg.general.alt_tab || cfg.general.win_key && !cfg.search.windows_start {
-        l.toggle(tr("Win and Alt+Tab over administrator windows"), tr("Ask for administrator approval for the shortcut helper when Smooth starts"), cfg.general.elevated_switcher, |c| {
-            c.general.elevated_switcher ^= true
-        });
+    if st.shortcut_installed || cfg.general.alt_tab || cfg.general.win_key && !cfg.search.windows_start {
+        let title = tr("Win and Alt+Tab over administrator windows");
+        if st.shortcut_busy {
+            l.row(title, tr("Waiting for your permission"), 0.0);
+        } else if st.shortcut_installed {
+            let on = cfg.general.elevated_switcher;
+            l.button(title, if on { tr("The shortcut helper runs only while Smooth is open") } else { tr("Off") }, tr("Remove"), Act::ShortcutSetup(false));
+            // Resetting preferences can pause an installation without requesting elevation.
+            if !on {
+                l.toggle(title, "", false, |c| c.general.elevated_switcher = true);
+            } else if let Some(error) = &st.shortcut_error {
+                l.note(error);
+            }
+        } else {
+            l.button(title, tr("Approve once to install the shortcut helper for this account"), tr("Install"), Act::ShortcutSetup(true));
+        }
     }
     if cfg.general.alt_tab {
         l.toggle(tr("Alt and the key above Tab"), tr("Goes through the windows of the app in front"), cfg.switcher.same_app, |c| c.switcher.same_app ^= true);
@@ -1224,7 +1238,9 @@ fn keys(l: &mut List) {
             l.ui.center(k, r, 12.5, 600, l.ui.c.dim);
         }
     }
-    l.note(tr("While a window that runs as administrator is in front, Windows keeps these keys to itself."));
+    if !st.shortcut_installed || !cfg.general.elevated_switcher {
+        l.note(tr("While a window that runs as administrator is in front, Windows keeps these keys to itself."));
+    }
 }
 
 /// How it went when a program was asked for its limits.
@@ -1467,6 +1483,39 @@ fn short_url(u: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_setup_requires_a_click_and_allows_removal_with_both_keys_off() {
+        use crate::ui::tests::{screen, state, Easel};
+        let easel = Easel::new();
+        let mut st = state();
+        let actions = |st: &State| {
+            easel
+                .draw(st, screen(1080.0), (600.0, 1400.0), |ui| body(ui, Page::Keys))
+                .spots
+                .into_iter()
+                .filter_map(|s| match s.act {
+                    Act::ShortcutSetup(on) => Some(on),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        // A previous opt-in for per-startup prompts never counts as installation.
+        st.cfg.general.elevated_switcher = true;
+        st.cfg.general.alt_tab = true;
+        assert_eq!(actions(&st), [true]);
+        st.shortcut_busy = true;
+        assert!(actions(&st).is_empty());
+        st.shortcut_busy = false;
+        st.shortcut_installed = true;
+        assert_eq!(actions(&st), [false]);
+        st.cfg.general.alt_tab = false;
+        st.cfg.general.win_key = false;
+        assert_eq!(actions(&st), [false]);
+        st.shortcut_installed = false;
+        assert!(actions(&st).is_empty());
+    }
+
     #[test]
     fn dropdowns_stay_on_the_settings_material() {
         use crate::ui::tests::{screen, state, Easel};

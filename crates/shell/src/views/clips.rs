@@ -453,6 +453,8 @@ pub fn shot(ui: &mut Ui) {
     s.glow = None;
     let keep = if i.pinned { (g::UNPIN, tr("Unpin")) } else { (g::PIN, tr("Keep")) };
     let read = (st.reads == Some(true)).then(|| (g::TEXT, tr("Copy the text in it"), Act::Words(p.into())));
+    let width = 36.0 * if read.is_some() { 5.0 } else { 4.0 };
+    ui.frost(rect(foot.right() - width, foot.y, width, foot.h), 14.0);
     for (glyph, label, act) in [
         (g::DELETE, tr("Delete"), Act::StashDelete(i.id)),
         (keep.0, keep.1, Act::StashPin(i.id)),

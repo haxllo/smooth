@@ -622,11 +622,15 @@ pub fn account_picture() -> Option<String> {
     ["Image192", "Image208", "Image240", "Image448", "Image96"].into_iter().filter_map(|n| reg_text(HKEY_LOCAL_MACHINE, &key, n)).find(|p| Path::new(p).is_file())
 }
 /// The number of the account, the way the registry writes it.
-fn own_sid() -> Option<String> {
+pub(crate) fn own_sid() -> Option<String> {
+    token_sid(unsafe { GetCurrentProcess() })
+}
+
+pub(crate) fn token_sid(process: HANDLE) -> Option<String> {
     use windows::Win32::Security::*;
     unsafe {
         let mut t = HANDLE::default();
-        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut t).ok()?;
+        OpenProcessToken(process, TOKEN_QUERY, &mut t).ok()?;
         // As long as the longest one there can be.
         let mut b = [0u64; 16];
         let r = GetTokenInformation(t, TokenUser, Some(b.as_mut_ptr() as _), size_of_val(&b) as u32, &mut 0);

@@ -203,6 +203,7 @@ fn miniature(r: Rect, count: usize, i: usize) -> Rect {
 }
 
 fn folder_icon<'a>(ui: &Ui, r: Rect, apps: impl Iterator<Item = &'a str> + Clone) {
+    ui.frost(r, FOLDER_RADIUS);
     if !ui.p.sees(r.inset(-4.0, -4.0)) {
         return;
     }

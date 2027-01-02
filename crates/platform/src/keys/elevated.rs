@@ -5,6 +5,8 @@ use crate::{util, wins};
 use std::cell::Cell;
 use windows::core::{w, PCWSTR};
 
+pub mod task;
+
 const SESSION: PCWSTR = w!("Smooth.Switcher.Session");
 const ROUTES: PCWSTR = w!("Smooth.Shortcuts.Enabled");
 const START_ENABLED: usize = 1;
@@ -34,9 +36,9 @@ fn enabled_routes(win: bool, their_start: bool, alt_tab: bool) -> usize {
     (if win && !their_start { START_ENABLED } else { 0 }) | (if alt_tab { SWITCH_ENABLED } else { 0 })
 }
 
-/// One request per opt-in or launch. Declining UAC keeps the usual hotkeys
-/// without asking again on every focus change.
-pub fn configure(host: isize, enabled: bool) {
+/// A startup request can only run the already-installed task. Missing or
+/// broken registrations leave ordinary shortcuts in place and never ask for UAC.
+pub fn configure(host: isize, enabled: bool, failed: impl FnOnce(String) + Send + 'static) {
     let window = util::hwnd(host);
     let active = session(window) != 0;
     let requested = enabled_routes(WIN.load(Relaxed) || WIN_ONLY.load(Relaxed), THEIR_START.load(Relaxed), ALT_TAB.load(Relaxed));
@@ -60,7 +62,6 @@ pub fn configure(host: isize, enabled: bool) {
     if wins::elevated(std::process::id()) {
         return;
     }
-    let Ok(exe) = std::env::current_exe() else { return };
     let token = (unsafe { GetTickCount64() } as isize).max(1);
     if unsafe { SetPropW(window, ROUTES, Some(HANDLE(requested as _))) }.is_err() {
         return;
@@ -69,9 +70,26 @@ pub fn configure(host: isize, enabled: bool) {
         let _ = unsafe { RemovePropW(window, ROUTES) };
         return;
     }
-    let args = format!("--switch-helper {host} {token}");
-    util::thread("ask for shortcuts", move || {
-        util::run(&exe.to_string_lossy(), &args, true);
+    util::thread("start shortcut helper", move || {
+        let current = || session(util::hwnd(host)) == token && !running();
+        if !current() {
+            return;
+        }
+        let message = match task::start() {
+            Err(e) => e.message(),
+            Ok(()) => {
+                for _ in 0..100 {
+                    if !current() {
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
+                "The shortcut helper did not connect. Check the Smooth Shortcuts task in Task Scheduler.".into()
+            }
+        };
+        if current() {
+            failed(message);
+        }
     });
 }
 
@@ -178,10 +196,8 @@ fn route(target: Target, key: VIRTUAL_KEY, down: bool, alt: bool) -> bool {
     match key {
         VK_TAB if !down => TAB_DOWN.replace(false),
         VK_TAB if alt => {
-            if !ACTIVE.get() {
-                if held(&[VK_CONTROL, VK_LWIN, VK_RWIN]) || !target.enabled(SWITCH_ENABLED) || !admin_foreground() {
-                    return false;
-                }
+            if !ACTIVE.get() && (held(&[VK_CONTROL, VK_LWIN, VK_RWIN]) || !target.enabled(SWITCH_ENABLED) || !admin_foreground()) {
+                return false;
             }
             let sent = target.send(if held(&[VK_SHIFT]) { PREVIOUS } else { NEXT });
             ACTIVE.set(sent);
@@ -210,17 +226,11 @@ unsafe extern "system" fn shortcut(code: i32, w: WPARAM, l: LPARAM) -> LRESULT {
     }
 }
 
-/// Entered before any regular shell initialization. The only permitted peer
-/// is a live Smooth host running this exact executable.
-pub fn run(host: isize, token: isize) {
-    let host = util::hwnd(host);
+/// The task has already checked the account and the host's installed path.
+fn run(host: HWND, token: isize) {
     let target = Target { host, token, pid: wins::pid(host) };
     let me = std::process::id();
     if token == 0 || !target.live() || wins::class(host) != "SmoothShellHost" || wins::token_elevated(me) != Some(true) || wins::token_elevated(target.pid) != Some(false) {
-        return;
-    }
-    let Some(path) = util::process_path(me) else { return };
-    if !util::process_path(target.pid).is_some_and(|p| path.eq_ignore_ascii_case(&p)) {
         return;
     }
     unsafe {

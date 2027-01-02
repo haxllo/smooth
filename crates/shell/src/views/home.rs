@@ -298,7 +298,7 @@ fn media(ui: &mut Ui, r: Rect) {
         let b = top.cut_right(34.0);
         let b = rect(b.x, b.y - 3.0, 28.0, 28.0);
         if on {
-            ui.p.fill(b, 14.0, tint.alpha(0.3));
+            ui.highlight(b, 14.0, tint.alpha(0.3));
         }
         let back = tabs(st).first().copied().unwrap_or_default();
         ui.icon_button(b, g::TEXT, tr("Lyrics"), Act::Tab(if on { back } else { Tab::Lyrics })).role = Role::Toggle(on);
@@ -327,7 +327,7 @@ fn media(ui: &mut Ui, r: Rect) {
         let line = row;
         let bar = rect(line.x, line.cy() - 2.0, line.w, 4.0);
         let v = (now / t.duration) as f32;
-        ui.p.fill(bar, 2.0, c.track);
+        ui.highlight(bar, 2.0, c.track);
         ui.p.fill(ui.fixed(rect(bar.x, bar.y, (bar.w * v).max(4.0), 4.0), bar), 2.0, tint);
         if t.can_seek {
             ui.p.circle(ui.fixed(rect(bar.x + bar.w * v, bar.y, 0.0, 4.0), bar).x, bar.cy(), 5.0, tint.mix(c.text, 0.3));
@@ -362,7 +362,7 @@ fn loudness(ui: &mut Ui, mut r: Rect, source: &str) {
     icon.role = Role::Toggle(s.muted);
     let line = rect(r.x + 4.0, r.y, r.w - 10.0, r.h);
     let bar = rect(line.x, line.cy() - 2.0, line.w, 4.0);
-    ui.p.fill(bar, 2.0, c.track);
+    ui.highlight(bar, 2.0, c.track);
     ui.p.fill(rect(bar.x, bar.y, (bar.w * v).max(4.0), 4.0), 2.0, c.dim);
     ui.p.circle(bar.x + bar.w * v, bar.cy(), 5.0, c.text);
     let spot = ui.spot(line, &pair(tr("Volume"), &name), 0.0, Act::Slide(Slide::App(s.exe.clone())));
@@ -516,6 +516,7 @@ pub fn body(ui: &mut Ui) {
                     ui.p.fill(b, 6.0, c.accent);
                     ui.p.icon(g::CHECK, b, 11.0, c.on_accent);
                 } else {
+                    ui.frost(b, 6.0);
                     ui.p.stroke(b, 6.0, 1.6, c.faint);
                 }
                 r.cut_left(10.0);
@@ -619,6 +620,7 @@ fn calendar(ui: &mut Ui, mut a: Rect, events: usize, fixed: Option<usize>) {
             if on {
                 ui.p.fill(q, 12.0, c.accent);
             } else if d == today {
+                ui.frost(q, 12.0);
                 ui.p.stroke(q, 12.0, 1.5, c.accent);
             }
             let col = if on {

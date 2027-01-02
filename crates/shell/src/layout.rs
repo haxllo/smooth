@@ -683,6 +683,38 @@ mod tests {
         }
     }
     #[test]
+    fn opening_start_does_not_cycle_the_outer_islands_when_disk_sampling_pauses() {
+        use Island::*;
+        let sh = shared();
+        let (mut ctx, mut st) = screen(2560.0, 1080.0);
+        st.cfg.bar.order = vec![Disk, Memory, Wallpaper, Cpu, Status, Pill, Apps, ShowDesktop];
+        st.cfg.bar.left.clear();
+        st.cfg.bar.right.clear();
+        st.cfg.bar.disk = DiskShows::Free;
+        st.cfg.bar.meters = smooth_core::config::Meters::Full;
+        let reading = smooth_platform::stats::Disk { letter: 'C', free: 123 << 30, total: 512 << 30, ..Default::default() };
+        st.stats.disks.push(reading.clone());
+        let panel = Some((Pill, crate::views::start::size(&st, ctx)));
+        let wide = islands(&st, &sh, &mut ctx, panel);
+        // Just short of fitting the whole row with the real disk label.
+        ctx.w = wide.last().unwrap().1.right() - wide[0].1.x + st.cfg.bar.distance * 2.0 - 4.0;
+        let ends = |row: &[(Island, Rect)]| [Disk, ShowDesktop].map(|i| row.iter().any(|p| p.0 == i));
+        assert_eq!(ends(&islands(&st, &sh, &mut ctx, None)), [true, true]);
+        let open = islands(&st, &sh, &mut ctx, panel);
+        assert_eq!(ends(&open), [false, false]);
+        for _ in 0..5 {
+            st.record_stats(Stats::default(), false, false);
+            assert_eq!(islands(&st, &sh, &mut ctx, panel), open);
+        }
+        assert_eq!(st.stats.disks, [reading]);
+        assert_eq!(ends(&islands(&st, &sh, &mut ctx, None)), [true, true]);
+        // A real empty reading still removes the drive. The narrow placeholder
+        // now fits, which would previously restart sampling on every other tick.
+        st.record_stats(Stats::default(), true, false);
+        assert!(st.stats.disks.is_empty());
+        assert_eq!(ends(&islands(&st, &sh, &mut ctx, panel)), [true, true]);
+    }
+    #[test]
     fn a_full_load_moves_nothing() {
         let sh = shared();
         let (mut ctx, mut st) = screen(1920.0, 1080.0);

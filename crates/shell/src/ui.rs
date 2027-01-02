@@ -5,6 +5,7 @@ use smooth_compose::reading::starts_rtl;
 use smooth_compose::{Align, Bitmap, Painter, TextStyle};
 use smooth_core::color::{Color, Palette};
 use smooth_core::{rect, Rect};
+use std::cell::RefCell;
 use std::rc::Rc;
 
 pub mod g {
@@ -252,6 +253,10 @@ pub struct Out {
     pub centre: Option<Rect>,
     /// Text fields: where the text starts, how wide it is, its size.
     pub edits: Vec<(Field, Rect, f32)>,
+    /// Local, unscaled rectangles that share the pane's blurred backdrop.
+    pub frost: Vec<(Rect, f32)>,
+    /// Track and active segment, below the labels in the compositor.
+    pub tabs: Option<(Rect, Rect)>,
 }
 impl Out {
     /// The same on a page of width `w` that is laid out from right to left.
@@ -262,8 +267,12 @@ impl Out {
         self.thumbs.iter_mut().for_each(|t| flip(&mut t.1));
         self.edits.iter_mut().for_each(|e| flip(&mut e.1));
         self.pin_cells.iter_mut().chain(&mut self.leaves).chain(&mut self.caret).chain(&mut self.centre).for_each(flip);
-        self.body.iter_mut().chain(&mut self.day).chain(&mut self.ring).for_each(|b| flip(&mut b.0));
+        self.body.iter_mut().chain(&mut self.day).chain(&mut self.ring).chain(&mut self.frost).for_each(|b| flip(&mut b.0));
         self.wave.iter_mut().for_each(|w| flip(&mut w.0));
+        if let Some((track, active)) = &mut self.tabs {
+            flip(track);
+            flip(active);
+        }
         self.marquee.iter_mut().chain(&mut self.verse).for_each(|t| flip(&mut t.0));
     }
 }
@@ -274,6 +283,9 @@ pub struct Ui<'a, 'p> {
     pub c: Palette,
     pub out: Out,
     pub ctx: Ctx,
+    pub slide_tabs: bool,
+    // Read-only drawing helpers can paint a highlight without adding a hit target.
+    frost: RefCell<Vec<(Rect, f32)>>,
 }
 
 /// What depends on the screen the view is on.
@@ -296,12 +308,16 @@ pub enum Kind {
 impl<'a, 'p> Ui<'a, 'p> {
     pub fn new(p: &'a mut Painter<'p>, st: &'a State, ctx: Ctx) -> Self {
         p.mirror(st.rtl);
-        Ui { p, st, c: st.pal, out: Out::default(), ctx }
+        Ui { p, st, c: st.pal, out: Out::default(), ctx, slide_tabs: false, frost: RefCell::default() }
     }
     /// What the view declared, where it really is on the page. Until then all places count from the side where one begins to
     /// read; whoever paints afterwards means the real ones too.
     pub fn done(self) -> Out {
+        if let Some((r, radius)) = self.out.ring {
+            self.frost(r, radius);
+        }
         let mut out = self.out;
+        out.frost = self.frost.into_inner();
         if self.p.mirrored() {
             out.mirror(self.p.size.0);
             self.p.mirror(false);
@@ -337,19 +353,48 @@ impl<'a, 'p> Ui<'a, 'p> {
     pub fn card(&self, r: Rect) {
         self.plate(r, 16.0, self.c.card);
     }
+    /// Blur only the backdrop. The control paints its usual colours on top.
+    pub fn frost(&self, r: Rect, radius: f32) {
+        if !self.c.glass || r.w < 2.0 || r.h < 2.0 {
+            return;
+        }
+        let radius = radius.min(0.5 * r.w.min(r.h));
+        // A nested control can share the previous card's blur.
+        let mut patches = self.frost.borrow_mut();
+        if patches.last().is_some_and(|(outer, q)| {
+            let pad = (q - radius).max(0.0);
+            r.x >= outer.x + pad && r.y >= outer.y + pad && r.right() <= outer.right() - pad && r.bottom() <= outer.bottom() - pad
+        }) {
+            return;
+        }
+        patches.push((r, radius));
+    }
+    /// A persistent highlight. Hover and press feedback are separate compositor
+    /// visuals, so moving the pointer never adds a new blur patch.
+    pub fn highlight(&self, r: Rect, radius: f32, col: Color) {
+        if col.a > 0.0 && col.a < 1.0 {
+            self.frost(r, radius);
+        }
+        self.p.fill(r, radius, col);
+    }
     /// A shape with a faint fill: a card, a field, a key.
     pub fn plate(&self, r: Rect, radius: f32, col: Color) {
-        plate(self.p, &self.c, r, radius, col);
+        if self.c.edge.is_some() {
+            plate(self.p, &self.c, r, radius, col);
+        } else {
+            self.highlight(r, radius, col);
+        }
     }
     /// The same for the one that is on.
     pub fn chosen(&self, r: Rect, radius: f32, strength: f32) {
         match self.c.edge {
             Some(_) => self.p.stroke(r.inset(1.0, 1.0), radius - 1.0, 2.0, self.c.accent),
-            None => self.p.fill(r, radius, self.c.accent.alpha(strength)),
+            None => self.highlight(r, radius, self.c.accent.alpha(strength)),
         }
     }
     /// The same in the colour of a song, fading towards the end of the line.
-    pub fn wash(&self, r: Rect, radius: f32, tint: Color, to: f32) {
+    pub fn wash(&mut self, r: Rect, radius: f32, tint: Color, to: f32) {
+        self.frost(r, radius);
         match self.c.edge {
             Some(_) => self.plate(r, radius, self.c.card),
             None => self.p.fill_gradient(r, radius, &[(0.0, tint.alpha(0.26)), (1.0, tint.alpha(to))], true),
@@ -387,6 +432,9 @@ impl<'a, 'p> Ui<'a, 'p> {
             Kind::Quiet => (Color::BLACK.alpha(0.0), self.c.dim),
         };
         let q = (r.h / 2.0).min(14.0);
+        if kind == Kind::Quiet {
+            self.frost(r, q);
+        }
         if kind == Kind::Normal {
             self.plate(r, q, bg);
         } else {
@@ -437,7 +485,12 @@ impl<'a, 'p> Ui<'a, 'p> {
         s
     }
     pub fn segments(&mut self, r: Rect, items: &[(String, bool, Act)]) {
-        self.plate(r, 12.0, self.c.well);
+        let slide = self.c.glass && self.slide_tabs && self.out.tabs.is_none() && items.iter().any(|item| item.1);
+        if slide {
+            self.frost(r, 12.0);
+        } else {
+            self.plate(r, 12.0, self.c.well);
+        }
         let (back, ink) = if self.c.edge.is_some() { (self.c.accent, self.c.on_accent) } else { (self.c.raised, self.c.text) };
         // Equal parts, unless one of the texts needs more. Then the others give of what they have to spare.
         let mut left = r.inset(3.0, 3.0);
@@ -450,7 +503,11 @@ impl<'a, 'p> Ui<'a, 'p> {
             let cell = left.cut_left(if fair { even } else { need + spare });
             left.cut_left(3.0);
             if *on {
-                self.p.fill(cell, 9.5, back);
+                if slide {
+                    self.out.tabs = Some((r, cell));
+                } else {
+                    self.p.fill(cell, 9.5, back);
+                }
             }
             self.center(label, cell.inset(4.0, 0.0), 12.5, if *on { 600 } else { 400 }, if *on { ink } else { self.c.dim });
             let s = self.spot(cell, label, 9.5, act.clone());
@@ -460,7 +517,7 @@ impl<'a, 'p> Ui<'a, 'p> {
 
     /// A segmented choice that cannot be changed: drawn muted, with no clickable spots.
     pub fn segments_locked(&mut self, r: Rect, items: &[(String, bool)]) {
-        self.p.fill(r, 12.0, self.c.well);
+        self.highlight(r, 12.0, self.c.well);
         let cells = r.inset(3.0, 3.0).columns(items.len(), 3.0);
         for ((label, on), cell) in items.iter().zip(cells) {
             if *on {
@@ -551,7 +608,10 @@ impl<'a, 'p> Ui<'a, 'p> {
         };
         match b {
             Some(b) => self.p.image_fit(&b, r, 1.0),
-            None => letter(self.p, &self.c, &self.st.app_name(k), r),
+            None => {
+                self.frost(r, r.h * 0.26);
+                letter(self.p, &self.c, &self.st.app_name(k), r);
+            }
         }
     }
     /// The title of a notification, and the website it comes from. A website writes the title itself, but not its address, so
@@ -696,6 +756,125 @@ pub mod tests {
     }
     pub fn screen(h: f32) -> Ctx {
         Ctx { apps: 0, monitor: 0, w: 1920.0, h }
+    }
+
+    #[test]
+    fn glass_groups_frost_without_changing_hit_targets() {
+        use smooth_core::config::Island;
+
+        let easel = Easel::new();
+        let mut st = state();
+        let ctx = screen(1080.0);
+        st.tab = Tab::Todo;
+        let home = |st: &State| easel.draw(st, ctx, crate::views::home::size(st, ctx), crate::views::home::draw);
+        let plain = home(&st);
+        assert!(plain.frost.is_empty());
+        let targets = |out: &Out| out.spots.iter().map(|s| (s.r, s.role)).collect::<Vec<_>>();
+        for dark in [false, true] {
+            st.pal = Palette::glass(dark, 0.6).with_glass_ink(1.0);
+            let out = home(&st);
+            assert_eq!(targets(&plain), targets(&out));
+            for field in [Field::Todo, Field::Agenda] {
+                let input = out.spots.iter().find(|s| matches!(s.act, Act::Field(f) if f == field)).unwrap();
+                assert_eq!(out.frost.iter().filter(|(r, _)| *r == input.r).count(), 1);
+            }
+            let tabs: Vec<_> = out.spots.iter().filter(|s| matches!(s.act, Act::Tab(_))).collect();
+            assert_eq!(tabs.len(), 3);
+            let tracks: Vec<_> = out.frost.iter().filter(|(r, _)| tabs.iter().any(|s| r.contains(s.r.cx(), s.r.cy()))).collect();
+            assert_eq!(tracks.len(), 1);
+            assert!(tabs.iter().all(|s| tracks[0].0.contains(s.r.cx(), s.r.cy())));
+            let cpu = What::Widget(Island::Cpu);
+            let out = easel.draw(&st, ctx, (340.0, 420.0), |ui| crate::views::draw(ui, &cpu));
+            assert_eq!(out.frost, [(rect(18.0, 48.0, 304.0, 80.0), 16.0)]);
+        }
+    }
+
+    #[test]
+    fn frost_preserves_foreground_colours_and_alpha() {
+        let easel = Easel::new();
+        let mut st = state();
+        let paint = |st: &State| {
+            easel.paint(st, screen(1080.0), (300.0, 432.0), |ui| {
+                let row = |i: u32| rect(4.0, 4.0 + i as f32 * 48.0, 292.0, 40.0);
+                ui.frost(row(0), 16.0);
+                ui.card(row(1));
+                ui.wash(row(2), 14.0, ui.c.accent, 0.07);
+                ui.field(row(3), Field::Search, "Search", Some(g::SEARCH), 13.0);
+                ui.segments(row(4), &[("Stash".into(), false, Act::Tab(Tab::Stash)), ("Todo".into(), true, Act::Tab(Tab::Todo))]);
+                ui.slider(row(5), 0.4, None, "Volume", Slide::Volume);
+                ui.button(row(6), Some(g::REFRESH), "Refresh", Kind::Normal, Act::RefreshWifi);
+                ui.button(row(7), None, "Refreshing…", Kind::Quiet, Act::None);
+                ui.button(row(8), None, "Open", Kind::Primary, Act::None);
+            })
+        };
+        for dark in [false, true] {
+            for focus in [None, Some(Field::Search)] {
+                st.field = focus;
+                st.pal = Palette::glass(dark, 0.6).with_glass_ink(1.0);
+                let (out, frosted) = paint(&st);
+                // Keep the exact same palette and turn off just the Glass treatment.
+                st.pal.glass = false;
+                let (plain, original) = paint(&st);
+                assert_eq!(out.frost.len(), 8);
+                assert!(plain.frost.is_empty());
+                assert!(frosted == original, "foreground changed with dark={dark}, focus={focus:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_glass_selection_moves_inside_a_stationary_track() {
+        let easel = Easel::new();
+        let mut st = state();
+        st.pal = Palette::glass(true, 0.6);
+        let ctx = screen(1080.0);
+        let draw = |st: &State| {
+            easel.draw(st, ctx, crate::views::home::size(st, ctx), |ui| {
+                ui.slide_tabs = true;
+                crate::views::home::draw(ui);
+            })
+        };
+        for rtl in [false, true] {
+            st.rtl = rtl;
+            let mut track = None;
+            let mut last = None;
+            for tab in [Tab::Stash, Tab::Todo, Tab::Notes] {
+                st.tab = tab;
+                let out = draw(&st);
+                let (base, face) = out.tabs.unwrap();
+                assert_eq!(*track.get_or_insert(base), base);
+                assert_eq!(out.frost.iter().filter(|(r, _)| *r == base).count(), 1);
+                assert!(out.spots.iter().any(|s| matches!(s.act, Act::Tab(t) if t == tab) && s.r == face));
+                if let Some(x) = last {
+                    assert_eq!(face.x < x, rtl);
+                }
+                last = Some(face.x);
+            }
+        }
+    }
+
+    #[test]
+    fn glass_search_follows_the_field_in_both_directions() {
+        let easel = Easel::new();
+        let mut st = state();
+        let at = rect(8.0, 4.0, 216.0, 40.0);
+        for rtl in [false, true] {
+            st.rtl = rtl;
+            for dark in [false, true] {
+                st.pal = Palette::glass(dark, 0.6);
+                let mut draw = |field| {
+                    st.field = field;
+                    easel.paint(&st, screen(1080.0), (300.0, 48.0), |ui| ui.field(at, Field::Search, "Search", Some(g::SEARCH), 13.0))
+                };
+                let (idle, low) = draw(None);
+                let (focused, high) = draw(Some(Field::Search));
+                assert_eq!(idle.frost, [(if rtl { at.mirror(300.0) } else { at }, 14.0)]);
+                assert_eq!(focused.frost, idle.frost);
+                assert_eq!(focused.spots[0].r, focused.frost[0].0);
+                let alpha = 4 * (24 * 300 + 150) + 3;
+                assert!(high[alpha] > low[alpha]);
+            }
+        }
     }
 
     #[test]

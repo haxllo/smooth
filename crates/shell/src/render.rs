@@ -367,6 +367,7 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
             What::Quick(Quick::Main)
         }
         "tray-quick" | "tray-pins" | "tray-bar" | "tray-arrow" => {
+            let mut tray = Vec::new();
             for (id, label) in [
                 ("Microsoft.Windows.Explorer", "Explorer"),
                 (r"C:\Windows\System32\notepad.exe", "Notepad"),
@@ -376,17 +377,17 @@ fn pick(st: &mut State, name: &str) -> Option<Vec<What>> {
                 (r"C:\Windows\System32\mstsc.exe", "Remote Desktop"),
             ] {
                 let Some(p) = crate::icons::load(id, None) else { continue };
-                let i = st.tray.len();
-                st.icons.borrow_mut().insert(format!("tray:{i}"), Some(Bitmap::new(p.w, p.h, p.bgra.clone())));
+                let i = tray.len();
                 let mut icon = os::tray::Icon::default();
                 icon.tip = label.into();
                 icon.pin_key = id.into();
                 icon.image = Some(Arc::new(p));
-                st.tray.push(icon);
+                tray.push(icon);
                 if matches!(i, 0 | 2 | 3) {
                     st.cfg.bar.toggle_tray_pin(id);
                 }
             }
+            st.set_tray(tray);
             match name {
                 "tray-bar" => {
                     for i in [Island::Wallpaper, Island::Github, Island::Ai] {
@@ -934,7 +935,7 @@ fn paint(gfx: &Rc<Gfx>, st: &State, list: &[What], open: Option<&What>, screen: 
             }
             Some(x) => {
                 let r = rect(40.0, 40.0, w - 80.0, h - 80.0);
-                if x != &What::Switcher {
+                if !x.is_switch_carousel(st) {
                     glass(p, st, r, views::radius(st, x, (r.w, r.h)));
                 }
                 view(p, st, ctx, x, r, scroll);

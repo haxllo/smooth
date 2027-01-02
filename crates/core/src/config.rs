@@ -60,6 +60,10 @@ choice!(
     SwitcherAt { Middle, Bar }
 );
 choice!(
+    /// How Alt+Tab displays the live window previews.
+    SwitcherLayout { Carousel, Grid }
+);
+choice!(
     /// When the bar leaves by itself.
     Hide { Never, Covered, Always }
 );
@@ -460,6 +464,7 @@ pub struct General {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Switcher {
+    pub layout: SwitcherLayout,
     pub place: SwitcherAt,
     /// Pointing at a window does not choose it.
     pub by_click: bool,
@@ -1627,6 +1632,16 @@ mod tests {
         let c = Config::parse(&toml::to_string_pretty(&c).unwrap());
         assert_eq!((c.status.hidden, c.status.seconds), (vec![Symbol::Sound], true));
         assert_eq!(Config::parse("[status]\nhidden = [\"toaster\"]\nseconds = true").status, Status { seconds: true, ..Default::default() });
+    }
+    #[test]
+    fn switcher_layout_defaults_to_carousel_and_resets_independently() {
+        let old = Config::parse("[switcher]\nby_click = true\nthis_screen = true\nsame_app = true\nplace = 'bar'");
+        assert_eq!(old.switcher.layout, SwitcherLayout::Carousel);
+        assert!(old.switcher.by_click && old.switcher.this_screen && old.switcher.same_app);
+        let grid = old.with("switcher.layout = 'grid'").unwrap();
+        let saved = Config::parse(&toml::to_string_pretty(&grid).unwrap());
+        assert_eq!(saved.switcher.layout, SwitcherLayout::Grid);
+        assert_eq!(saved.reset(&["switcher.layout"]).switcher, old.switcher);
     }
     #[test]
     fn middle_click_keeps_the_old_default_and_remembers_the_choice() {

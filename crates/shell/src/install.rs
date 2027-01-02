@@ -1,5 +1,5 @@
-//! Everything written outside the data folder: starting with Windows, the installed copy, and
-//! the connection to Claude Code. All of it belongs to the current user and can be undone.
+//! Starting with Windows, the installed copy, and the connection to Claude Code.
+//! The optional administrator shortcut task has its own installer in keys::elevated.
 use crate::win::{call, Call};
 use smooth_core::i18n::{pair, tr};
 use smooth_core::store::write_atomic;
@@ -146,6 +146,9 @@ pub fn uninstall() -> Done {
     call(Call::Quit);
     std::thread::sleep(Duration::from_millis(1500));
     taskbar::restore();
+    if smooth_platform::keys::elevated::task::installed() {
+        smooth_platform::keys::elevated::task::request(0, false)?;
+    }
     if claude_undo().is_ok() {
         // Both were only there to give the status line back.
         for f in [earlier_line(), before_us(&claude_settings())] {

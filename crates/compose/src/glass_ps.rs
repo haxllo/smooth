@@ -28,8 +28,72 @@ mod embedded {
 }
 
 const MAX_LENSES: usize = 8;
-/// Most panes one ink vote can classify at once.
-const MAX_INK_SHAPES: usize = 16;
+/// Rounded patches of the pane that read a softer level of the same backdrop.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Frost {
+    patches: Vec<(Rect, f32)>,
+    /// A positive reach selects the whole-popup material, even with shadows off.
+    /// Same pixel offset, strength and reach as the native nine-grid shadow.
+    pub(crate) popup_shadow: [f32; 4],
+    /// A floating control without a surrounding pane (the Alt+Tab carousel).
+    pub standalone: bool,
+}
+
+impl Frost {
+    pub(crate) fn popup((dx, dy): (f32, f32), strength: f32, reach: f32) -> Self {
+        Self { popup_shadow: [dx, dy, strength, reach], ..Self::default() }
+    }
+
+    pub fn add(&mut self, r: Rect, radius: f32) {
+        if r.w > 0.0 && r.h > 0.0 {
+            self.patches.push((r, radius.clamp(0.0, r.w.min(r.h) * 0.5)));
+        }
+    }
+
+    pub(crate) fn patches(&self) -> &[(Rect, f32)] {
+        &self.patches
+    }
+
+    /// A dense grid can have more highlights than the shader has slots. Split
+    /// the scissor, keeping the original bounds of any highlight crossing the
+    /// split. Each pixel is still shaded and blended exactly once.
+    fn tiles(&self, clip: D3DRECT, draw: &mut impl FnMut(D3DRECT, &[(Rect, f32)])) {
+        if self.patches.len() <= MAX_LENSES {
+            return draw(clip, &self.patches);
+        }
+        let mut slots = [(Rect::default(), 0.0); MAX_LENSES];
+        let mut n = 0;
+        let (mut x0, mut y0, mut x1, mut y1) = (clip.right, clip.bottom, clip.left, clip.top);
+        for &(r, radius) in &self.patches {
+            if r.x >= clip.right as f32 || r.right() <= clip.left as f32 || r.y >= clip.bottom as f32 || r.bottom() <= clip.top as f32 {
+                continue;
+            }
+            if n < MAX_LENSES {
+                slots[n] = (r, radius);
+            }
+            n += 1;
+            let x = (r.cx().floor() as i32).clamp(clip.left, clip.right - 1);
+            let y = (r.cy().floor() as i32).clamp(clip.top, clip.bottom - 1);
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x), y1.max(y));
+        }
+        if n <= MAX_LENSES || (x0 == x1 && y0 == y1) {
+            return draw(clip, &slots[..n.min(MAX_LENSES)]);
+        }
+        if x1 - x0 > y1 - y0 {
+            let middle = (x0 + x1 + 1) / 2;
+            self.tiles(D3DRECT { right: middle, ..clip }, draw);
+            self.tiles(D3DRECT { left: middle, ..clip }, draw);
+        } else {
+            let middle = (y0 + y1 + 1) / 2;
+            self.tiles(D3DRECT { bottom: middle, ..clip }, draw);
+            self.tiles(D3DRECT { top: middle, ..clip }, draw);
+        }
+    }
+}
+
+/// One byte per pane. Allow a full bar plus panels, menus, tooltips and
+/// outgoing surfaces without dropping the whole batch of backdrop samples.
+const MAX_INK_SHAPES: usize = 64;
 
 /// Which foreground the glass over a backdrop needs: white ink on dark glass,
 /// black ink on light glass. The same two categories as Nex's optical ink vote.
@@ -144,6 +208,7 @@ struct Cb {
     classic: [f32; 4],
     liquid: [f32; 4],
     fade: [f32; 4],
+    popup_shadow: [f32; 4],
 }
 
 /// The backdrop and its frost pyramid.
@@ -470,13 +535,13 @@ impl GlassPs {
     /// `radius` is the corner radius in device pixels, `scale` is device pixels per
     /// CSS pixel. The buffer is the whole screen; each shape blends into it.
     #[allow(clippy::too_many_arguments)]
-    pub fn draw_shape(&self, target: &ID3D11RenderTargetView, buffer: (u32, u32), rect: (f32, f32, f32, f32), radius: f32, scale: f32, look: &Look) -> Result<(), String> {
+    pub fn draw_shape(&self, target: &ID3D11RenderTargetView, buffer: (u32, u32), rect: (f32, f32, f32, f32), radius: f32, scale: f32, look: &Look, frost: &Frost) -> Result<(), String> {
         let region = self.region.borrow();
         let region = region.as_ref().ok_or("no prepared backdrop")?;
         let (bx, by, bw, bh) = (rect.0, rect.1, rect.2, rect.3);
         let (half_w, half_h) = (bw / (2.0 * scale), bh / (2.0 * scale));
         let radius_css = radius / scale;
-        let cb = Cb {
+        let mut cb = Cb {
             win: [buffer.0 as f32, buffer.1 as f32, region.w as f32, region.h as f32],
             reg: [0.0, 0.0, region.w as f32, region.h as f32],
             shape: [half_w.max(1e-3), half_h.max(1e-3), radius_css, scale],
@@ -485,7 +550,7 @@ impl GlassPs {
             c: [look.contrast, look.rim, look.rim_width, look.shade],
             d: [look.light, look.shadow[0], look.shadow[1], look.shadow[2]],
             tint: look.tint,
-            pass: [look.moving as u8 as f32, 0.0, 0.0, 0.0],
+            pass: [look.moving as u8 as f32, 0.0, frost.standalone as u8 as f32, 0.0],
             ext: [0.0, 0.0, 0.0, 0.0],
             // The glass centre against the buffer centre.
             sub: [bx + bw * 0.5 - buffer.0 as f32 * 0.5, by + bh * 0.5 - buffer.1 as f32 * 0.5, 0.0, 0.0],
@@ -493,10 +558,18 @@ impl GlassPs {
             classic: [0.0, 0.0, 0.0, if look.liquid { 1.0 } else { 0.0 }],
             liquid: [0.0, 0.0, 0.0, 0.0],
             fade: [look.fade.clamp(0.0, 1.0); 4],
+            popup_shadow: frost.popup_shadow,
             ..Cb::default()
         };
         // Only the pane and its shadow are drawn, so the rest of the buffer is kept.
-        let reach = look.shadow[2] * scale + 4.0;
+        let [dx, dy, strength, spread] = frost.popup_shadow;
+        let reach = if spread <= 0.0 {
+            look.shadow[2] * scale
+        } else if strength > 0.0 {
+            spread + dx.abs().max(dy.abs())
+        } else {
+            0.0
+        } + 4.0;
         let left = ((bx - reach).floor() as i32).max(0);
         let top = ((by - reach).floor() as i32).max(0);
         let right = ((bx + bw + reach).ceil() as i32).min(buffer.0 as i32);
@@ -506,9 +579,17 @@ impl GlassPs {
         }
         let scissor = D3DRECT { left, top, right, bottom };
         unsafe {
-            self.ctx.RSSetScissorRects(Some(&[scissor]));
             self.ctx.OMSetBlendState(Some(&self.blend), Some(&[0.0f32; 4]), u32::MAX);
-            self.pass(&self.ps_glass, target, buffer.0, buffer.1, &region.full, &cb);
+            frost.tiles(scissor, &mut |clip, patches| {
+                // Share the rounded lens slots without enabling their refractive rims.
+                cb.pass[1] = patches.len() as f32;
+                for (i, &(r, radius)) in patches.iter().enumerate() {
+                    cb.lens[i] = [r.cx(), r.cy(), r.w * 0.5, r.h * 0.5];
+                    cb.lens[2 * MAX_LENSES + i][0] = radius;
+                }
+                self.ctx.RSSetScissorRects(Some(&[clip]));
+                self.pass(&self.ps_glass, target, buffer.0, buffer.1, &region.full, &cb);
+            });
             self.unbind();
         }
         Ok(())
@@ -560,4 +641,162 @@ unsafe fn shader_ps(dev: &ID3D11Device, bytes: &[u8], entry: &str) -> Result<ID3
     let mut ps: Option<ID3D11PixelShader> = None;
     unsafe { dev.CreatePixelShader(bytes, None, Some(&mut ps as *mut _)) }.map_err(|e| format!("{entry} failed: {e:?}"))?;
     ps.ok_or_else(|| format!("{entry} came back empty"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use smooth_shapes::rect;
+    use windows::Win32::Foundation::HMODULE;
+
+    // D3D's software driver. No desktop capture or display surface.
+    fn software_device() -> (ID3D11Device, ID3D11DeviceContext) {
+        let mut dev = None;
+        unsafe { D3D11CreateDevice(None, D3D_DRIVER_TYPE_WARP, HMODULE::default(), D3D11_CREATE_DEVICE_BGRA_SUPPORT, None, D3D11_SDK_VERSION, Some(&mut dev), None, None) }.unwrap();
+        let dev = dev.unwrap();
+        let ctx = unsafe { dev.GetImmediateContext() }.unwrap();
+        (dev, ctx)
+    }
+
+    #[test]
+    fn first_ink_vote_includes_popups_after_a_full_bar() {
+        let (dev, ctx) = software_device();
+        let ps = GlassPs::new(&dev, &ctx).unwrap();
+        let (w, h) = (256, 128);
+        let src = unsafe { Region::new(&dev, w, h) }.unwrap();
+        let halves: Vec<u32> = (0..w * h).map(|i| if i % w < w / 2 { 0xff000000 } else { 0xffffffff }).collect();
+        unsafe { ctx.UpdateSubresource(&src.tex, 0, None, halves.as_ptr().cast(), w * 4, 0) };
+        ps.prepare(&src.tex, (w, h)).unwrap();
+        let mut shapes = vec![(rect(150.0, 70.0, 40.0, 32.0), 16.0); 16];
+        shapes.push((rect(12.0, 8.0, 100.0, 100.0), 18.0));
+        shapes.push((rect(140.0, 12.0, 100.0, 30.0), 11.0));
+        ps.probe_inks(&shapes, 1.0, &[]).unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(tones) = ps.read_inks(shapes.len()).unwrap() {
+                assert_eq!(&tones[16..], &[InkTone::White, InkTone::Black]);
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 2, "ink readback timed out");
+            std::thread::yield_now();
+        }
+    }
+
+    fn stripe_renderer() -> impl Fn(&Look, &Frost, Rect, f32, f32) -> (Vec<u8>, Vec<u8>) {
+        let (w, h) = (256u32, 128u32);
+        let (dev, ctx) = software_device();
+        let ps = GlassPs::new(&dev, &ctx).unwrap();
+        let src = unsafe { Region::new(&dev, w, h) }.unwrap();
+        let target = unsafe { Region::new(&dev, w, h) }.unwrap();
+        let stripes: Vec<u32> = (0..w * h).map(|i| if (i % w) % 24 < 12 { 0xff000000 } else { 0xffffffff }).collect();
+        unsafe { ctx.UpdateSubresource(&src.tex, 0, None, stripes.as_ptr().cast(), w * 4, 0) };
+        ps.prepare(&src.tex, (w, h)).unwrap();
+        let mut staging = None;
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..Default::default()
+        };
+        unsafe { dev.CreateTexture2D(&desc, None, Some(&mut staging)) }.unwrap();
+        let staging = staging.unwrap();
+        move |look, frost, pane: Rect, radius, scale| {
+            ps.clear(&target.rtv[0]);
+            ps.draw_shape(&target.rtv[0], (w, h), (pane.x, pane.y, pane.w, pane.h), radius, scale, look, frost).unwrap();
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            unsafe {
+                ctx.CopySubresourceRegion(&staging, 0, 0, 0, 0, &target.tex, 0, None);
+                ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).unwrap();
+                let row = |y| std::slice::from_raw_parts(mapped.pData.cast::<u8>().add(y * mapped.RowPitch as usize), w as usize * 4).to_vec();
+                let rows = (row(64), row(24));
+                ctx.Unmap(&staging, 0);
+                rows
+            }
+        }
+    }
+
+    #[test]
+    fn popup_shadow_follows_the_drop_and_leaves_the_frost_untouched() {
+        let render = stripe_renderer();
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            let reach = (34.0 * scale).round();
+            let drop = (reach * 0.18).round();
+            let pane = rect(64.0, 64.0 - 15.0 * scale, 128.0, 30.0 * scale);
+            for moving in [false, true] {
+                let look = Look { moving, ..Look::bar([0.0; 4]) };
+                let draw = |dx, strength| render(&look, &Frost::popup((dx, 0.0), strength, reach), pane, 11.0 * scale, scale).0;
+                let off = draw(drop, 0.0);
+                let right = draw(drop, 1.0);
+                let left = draw(-drop, 1.0);
+                let alpha = |row: &[u8], x: usize| row[4 * x + 3];
+                assert_eq!(alpha(&off, 192), 0);
+                assert!(alpha(&right, 192) > 220);
+                assert!(alpha(&right, 192) > alpha(&right, 192 + drop as usize));
+                assert!(alpha(&right, 192 + drop as usize) > alpha(&right, 192 + 2 * drop as usize));
+                for i in 0..64 {
+                    assert_eq!(alpha(&right, 192 + i), alpha(&left, 63 - i));
+                }
+                assert_eq!(&right[64 * 4..192 * 4], &off[64 * 4..192 * 4]);
+                assert_eq!(&left[64 * 4..192 * 4], &off[64 * 4..192 * 4]);
+                let values = off[104 * 4..152 * 4].iter().step_by(4);
+                assert!(values.clone().max().unwrap() - values.min().unwrap() < 50);
+            }
+        }
+    }
+
+    #[test]
+    fn frost_softens_only_the_inside_of_the_control() {
+        let render = stripe_renderer();
+        let draw = |look: &Look, frost: &Frost| render(look, frost, rect(0.0, 0.0, 256.0, 128.0), 20.0, 1.0);
+        for moving in [false, true] {
+            let mut look = Look::liquid([0.0; 4]);
+            look.moving = moving;
+            let mut frost = Frost::default();
+            let (base, top) = draw(&look, &frost);
+            frost.add(rect(88.0, 24.0, 96.0, 80.0), 18.0);
+            let (frosted, corner) = draw(&look, &frost);
+            assert_eq!(&base[..88 * 4], &frosted[..88 * 4]);
+            assert_eq!(&top[88 * 4..94 * 4], &corner[88 * 4..94 * 4]);
+            let range = |row: &[u8]| {
+                let values = row[104 * 4..168 * 4].iter().step_by(4);
+                values.clone().max().unwrap() - values.min().unwrap()
+            };
+            assert!(range(&base) > 80, "stripe contrast before frost: {}", range(&base));
+            assert!(range(&frosted) < range(&base) / 2, "stripe contrast {} -> {}", range(&base), range(&frosted));
+            assert!((70..190).contains(&frosted[128 * 4]), "the mip chain must contain the image");
+
+            let menu = Frost::popup((0.0, 6.0), 1.0, 34.0);
+            let (inside, _) = draw(&look, &menu);
+            assert_eq!(&inside[104 * 4..168 * 4], &frosted[104 * 4..168 * 4]);
+
+            // Two rows of twelve, including controls across scissor boundaries.
+            // A late patch must look exactly as it does when drawn alone.
+            let mut grid = Frost::default();
+            for y in [24.0, 64.0] {
+                for i in 0..12 {
+                    grid.add(rect(10.0 + i as f32 * 20.0, y - 8.0, 16.0, 16.0), 7.0);
+                }
+            }
+            let (row, first) = draw(&look, &grid);
+            for i in 0..12 {
+                let x = 10 + i * 20;
+                let mut single = Frost::default();
+                single.add(rect(x as f32, 56.0, 16.0, 16.0), 7.0);
+                let (alone, _) = draw(&look, &single);
+                let span = x * 4..(x + 20) * 4;
+                assert_eq!(row[span.clone()], alone[span.clone()]);
+                assert_ne!(row[span.clone()], base[span.clone()]);
+                assert_ne!(first[span.clone()], top[span]);
+            }
+            grid.standalone = true;
+            let (floating, _) = draw(&look, &grid);
+            assert_eq!(floating[128 * 4 + 3], 0, "gap between carousel controls");
+            assert_eq!(floating[138 * 4 + 3], 255, "centre of carousel control");
+        }
+    }
 }

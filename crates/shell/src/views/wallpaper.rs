@@ -93,7 +93,7 @@ pub fn draw(ui: &mut Ui) {
         let d = offset.abs();
         let radius = 13.0f32.min(r.w * 0.5);
         let alpha = (1.0 - d.min(2.0) * 0.14) * ((2.5 - d) * 2.0).min(1.0);
-        ui.p.fill(r, radius, c.well);
+        ui.highlight(r, radius, c.well);
         if let Some(b) = st.icon(&format!("wall:{p}")) {
             ui.p.image(&b, r, radius, alpha);
         } else if r.w > 36.0 {
@@ -108,12 +108,12 @@ pub fn draw(ui: &mut Ui) {
         }
         if p.eq_ignore_ascii_case(&st.wall_current) {
             let b = rect(r.right() - 32.0, r.y + 8.0, 24.0, 24.0);
-            ui.p.fill(b, 12.0, Color::BLACK.alpha(0.64));
+            ui.highlight(b, 12.0, Color::BLACK.alpha(0.64));
             ui.p.icon(g::CHECK, b, 12.0, Color::WHITE);
         }
         if is_video_path(p) {
             let b = rect(r.x + 8.0, r.bottom() - 32.0, 24.0, 24.0);
-            ui.p.fill(b, 12.0, Color::BLACK.alpha(0.64));
+            ui.highlight(b, 12.0, Color::BLACK.alpha(0.64));
             ui.p.icon(g::PLAY, b.offset(0.5, 0.0), 11.0, Color::WHITE);
         }
         let act = if i == selected { apply.clone() } else { Act::BrowseWallpaper(st.wall_wheel.distance(i, n)) };
@@ -136,6 +136,7 @@ pub fn draw(ui: &mut Ui) {
     let mut caption = rect(strip.cx() - half, row.y, half * 2.0, row.h);
     if n > 1 && caption.w >= 100.0 {
         caption = caption.center(caption.w.min(strip.w * 0.34).max(100.0), FOOT);
+        ui.frost(caption.inset(0.0, 3.0), 14.0);
         ui.icon_button(caption.cut_left(FOOT), g::LEFT, tr("Previous"), Act::BrowseWallpaper(-1));
         ui.icon_button(caption.cut_right(FOOT), g::RIGHT, tr("Next"), Act::BrowseWallpaper(1));
     }

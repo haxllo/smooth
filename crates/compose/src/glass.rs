@@ -4,6 +4,7 @@
 //! share one spring sample. Other materials run their springs entirely in the compositor.
 use crate::effect::Effect;
 use crate::gfx::Gfx;
+use crate::glass_ps::Frost;
 use smooth_motion::{Animated, Spring};
 use smooth_shapes::color::{Color, Palette};
 use smooth_shapes::{rect, Rect};
@@ -42,8 +43,10 @@ pub struct GlassStyle {
     pub backdrop: Backdrop,
     pub lens: bool,
     pub bare: bool,
+    scale: f32,
     /// None at all, if nobody wants one.
     shadow: Option<CompositionNineGridBrush>,
+    shadow_strength: f32,
     shadow_reach: f32,
     /// How far it falls, and which way.
     shadow_drop: (f32, f32),
@@ -71,7 +74,7 @@ impl GlassStyle {
         };
         let shadow = if strength > 0.0 { Some(make()?) } else { None };
         let drop = (reach * 0.18).round();
-        Ok(GlassStyle { lens: false, bare: false, backdrop, shadow, shadow_reach: reach, shadow_drop: (way.0 * drop, way.1 * drop) })
+        Ok(GlassStyle { lens: false, bare: false, scale, backdrop, shadow, shadow_strength: strength, shadow_reach: reach, shadow_drop: (way.0 * drop, way.1 * drop) })
     }
 }
 
@@ -126,7 +129,43 @@ pub struct Glass {
     moving: Cell<bool>,
     transition: Cell<Option<Transition>>,
     /// Blurs what other glass of the same window shows underneath.
-    frost: RefCell<Option<SpriteVisual>>,
+    frost: Option<Overlap>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum OverlapKind {
+    Menu,
+    Tooltip,
+    Folder,
+}
+
+struct Overlap {
+    visual: SpriteVisual,
+    kind: OverlapKind,
+}
+
+impl Overlap {
+    fn popup(&self) -> bool {
+        matches!(self.kind, OverlapKind::Menu | OverlapKind::Tooltip)
+    }
+
+    fn style(&self, c: &Compositor, s: &GlassStyle) -> Result<()> {
+        let sigma = match () {
+            _ if s.bare => None,
+            _ if s.lens => self.popup().then_some(16.0 * s.scale),
+            _ if self.kind != OverlapKind::Tooltip && matches!(s.backdrop, Backdrop::Live) => Some(s.shadow_reach * 0.6),
+            _ => None,
+        };
+        if let Some(sigma) = sigma {
+            // Sample only lower visuals in Smooth's content window. The lens
+            // handles other apps, and the popup's labels are above this.
+            let src = CompositionEffectSourceParameter::Create(h!("below"))?;
+            let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, sigma))?.CreateBrush()?;
+            brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
+            self.visual.SetBrush(&brush)?;
+        }
+        self.visual.SetIsVisible(sigma.is_some())
+    }
 }
 
 const NAMES: [&HSTRING; 5] = [h!("px"), h!("py"), h!("w"), h!("h"), h!("r")];
@@ -231,20 +270,31 @@ impl Glass {
             lens: Cell::new(false),
             moving: Cell::new(false),
             transition: Cell::new(None),
-            frost: RefCell::new(None),
+            frost: None,
         })
     }
 
     /// For glass that lies on other glass. The live backdrop only knows what is behind the window, so
     /// without this the text underneath would shine through. Call it before `style`.
-    pub fn over(&self) -> Result<()> {
+    pub fn over(&mut self, kind: OverlapKind) -> Result<()> {
         let v = self.gfx.compositor.CreateSpriteVisual()?;
         v.StartAnimation(h!("Offset"), &self.expr(h!("Vector3(g.px - g.w * g.ax, g.py - g.h * g.ay, 0)"))?)?;
         v.StartAnimation(h!("Size"), &self.expr(h!("Vector2(g.w, g.h)"))?)?;
         self.backdrop.Parent()?.Children()?.InsertAbove(&v, &self.backdrop)?;
-        self.frost.replace(Some(v));
+        self.frost = Some(Overlap { visual: v, kind });
         Ok(())
     }
+
+    fn lens_popup(&self, s: &GlassStyle) -> bool {
+        s.lens && !s.bare && self.frost.as_ref().is_some_and(Overlap::popup)
+    }
+
+    /// Keep the popup's desktop blur and shadow in the same pass as the lens.
+    /// The compositor's filled shadow would also darken the translucent body.
+    pub fn popup_frost(&self, s: &GlassStyle) -> Option<Frost> {
+        self.lens_popup(s).then(|| Frost::popup(s.shadow_drop, s.shadow_strength, s.shadow_reach))
+    }
+
     /// A formula in which `g` is the shape.
     fn expr(&self, e: &HSTRING) -> Result<ExpressionAnimation> {
         let x = self.gfx.compositor.CreateExpressionAnimationWithExpression(e)?;
@@ -262,16 +312,22 @@ impl Glass {
                 self.props.InsertScalar(name, a.target())?;
             }
         }
+        let c = &self.gfx.compositor;
+        if let Some(frost) = &self.frost {
+            frost.style(c, s)?;
+        }
         if s.lens || s.bare {
-            // The shader glass window behind this surface already carries the
-            // backdrop, tint, rim and shadow, or this surface is bare (switcher).
-            // Only the content shows here.
+            // The lens supplies the backdrop, tint and outside shadow. Draw a
+            // continuous hairline above the blur, independent of the glints.
             self.backdrop.SetIsVisible(false)?;
             self.tint.SetIsVisible(false)?;
             self.shadow.SetIsVisible(false)?;
-            self.rim.SetIsVisible(false)?;
-            if let Some(f) = &*self.frost.borrow() {
-                f.SetIsVisible(false)?;
+            let popup = self.lens_popup(s);
+            self.rim.SetIsVisible(popup)?;
+            if popup {
+                let line = self.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
+                line.SetStrokeThickness(1.0)?;
+                line.SetStrokeBrush(&c.CreateColorBrushWithColor(ui_color(p.rim.0.mix(p.rim.1, 0.35)))?)?;
             }
             return Ok(());
         }
@@ -279,7 +335,6 @@ impl Glass {
         self.tint.SetIsVisible(true)?;
         self.shadow.SetIsVisible(true)?;
         self.rim.SetIsVisible(true)?;
-        let c = &self.gfx.compositor;
         match &s.backdrop {
             Backdrop::Live => {
                 if let Ok(behind) = c.CreateHostBackdropBrush() {
@@ -295,16 +350,6 @@ impl Glass {
             }
             Backdrop::Wallpaper(b) => self.backdrop.SetBrush(b)?,
             Backdrop::Solid => self.backdrop.SetBrush(&c.CreateColorBrushWithColor(ui_color(p.solid))?)?,
-        }
-        if let Some(f) = &*self.frost.borrow() {
-            let live = matches!(s.backdrop, Backdrop::Live);
-            if live {
-                let src = CompositionEffectSourceParameter::Create(h!("below"))?;
-                let brush = c.CreateEffectFactory(&Effect::blur(src.cast::<IGraphicsEffectSource>()?, s.shadow_reach * 0.6))?.CreateBrush()?;
-                brush.SetSourceParameter(h!("below"), &c.CreateBackdropBrush()?)?;
-                f.SetBrush(&brush)?;
-            }
-            f.SetIsVisible(live)?;
         }
         // The wallpaper is drawn as if the sprite were the whole screen.
         let expr = |e: &HSTRING| self.expr(e);
@@ -447,6 +492,10 @@ impl Glass {
     /// Opacity of the pane right now: `pop_in` fades up, `pop_out` fades down, else 1.
     pub fn fade(&self, now: Instant) -> f32 {
         self.transition.get().map_or(1.0, |t| t.at(now).0)
+    }
+    /// Same scale as the content root during a pop-in or pop-out.
+    pub fn content_scale(&self, now: Instant) -> f32 {
+        self.transition.get().map_or(1.0, |t| t.at(now).1)
     }
     pub fn target(&self) -> Shape {
         let v = self.values.borrow();
@@ -704,7 +753,7 @@ fn ease_both(c: &Compositor) -> Result<CubicBezierEasingFunction> {
 
 /// Solve the time component of the same cubic Bezier as `ease`. Its derivative
 /// stays positive, so Newton's method converges in a few iterations.
-fn ease_out(t: f32) -> f32 {
+pub fn ease_out(t: f32) -> f32 {
     let mut u = t;
     for _ in 0..5 {
         let x = ((0.58 * u - 0.06) * u + 0.48) * u;
@@ -719,6 +768,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lens_popups_keep_one_hairline_and_blur_only_under_their_content() -> Result<()> {
+        use windows::Win32::System::WinRT::*;
+        let options = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
+        let _queue = unsafe { CreateDispatcherQueueController(options)? };
+        let gfx = Gfx::new()?;
+        let mut style = GlassStyle::new(&gfx, Backdrop::Live, 1.5, (0.8, 1.0), (0.0, 1.0))?;
+        style.lens = true;
+        let pal = Palette::glass(true, 0.6);
+        for kind in [OverlapKind::Menu, OverlapKind::Tooltip] {
+            let mut popup = Glass::new(&gfx, (1200.0, 800.0))?;
+            popup.over(kind)?;
+            let overlap = &popup.frost.as_ref().unwrap().visual;
+            popup.style(&style, &pal)?;
+            assert!(overlap.IsVisible()?);
+            assert_eq!(overlap.Parent()?, popup.content.Parent()?);
+            let brush = overlap.Brush()?.cast::<CompositionEffectBrush>()?;
+            brush.GetSourceParameter(h!("below"))?.cast::<CompositionBackdropBrush>()?;
+            assert!(!popup.backdrop.IsVisible()? && !popup.tint.IsVisible()? && !popup.shadow.IsVisible()?);
+            assert_eq!(popup.popup_frost(&style).unwrap().popup_shadow, [0.0, 9.0, 0.8, 51.0]);
+            assert!(popup.rim.IsVisible()?);
+            assert_eq!(popup.rim.Shapes()?.Size()?, 1);
+            let line = popup.rim.Shapes()?.GetAt(0)?.cast::<CompositionSpriteShape>()?;
+            line.Geometry()?.cast::<CompositionRoundedRectangleGeometry>()?;
+            assert_eq!(line.StrokeThickness()?, 1.0);
+            assert!(line.StrokeBrush()?.cast::<CompositionColorBrush>()?.Color()?.A > 0);
+            popup.style(&style.plain(false), &pal)?;
+            assert_eq!(overlap.IsVisible()?, kind == OverlapKind::Menu);
+            assert!(popup.shadow.IsVisible()?);
+            popup.style(&style, &pal)?;
+            assert!(overlap.IsVisible()? && popup.rim.IsVisible()?);
+        }
+
+        let mut folder = Glass::new(&gfx, (1200.0, 800.0))?;
+        folder.over(OverlapKind::Folder)?;
+        folder.style(&style, &pal)?;
+        assert!(!folder.frost.as_ref().unwrap().visual.IsVisible()? && !folder.rim.IsVisible()?);
+        assert!(folder.popup_frost(&style).is_none());
+        Ok(())
+    }
+
+    #[test]
     fn live_panel_and_content_clip_shrink_together() -> Result<()> {
         use windows::Win32::System::WinRT::*;
         let options = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
@@ -731,14 +821,16 @@ mod tests {
         glass.set_anchor(0.5, 1.0)?;
         let small = Shape { rect: rect(890.0, 1028.0, 140.0, 40.0), radius: 20.0 };
         glass.move_to(Shape { rect: rect(620.0, 368.0, 680.0, 700.0), radius: 32.0 }, None)?;
-        glass.move_to(small, Some(Spring::new(37.8, 1.0)))?;
+        // Sample frame zero at the exact starting height. A few microseconds
+        // into the spring, f32 rounding can put it one ULP above 700.
         let start = Instant::now();
+        glass.move_to(small, Some(Spring::new(37.8, 1.0)))?;
         let mut previous = 700.0;
         for frame in 0..32 {
             let now = start + Duration::from_millis(8 * frame);
             glass.sync_lens(now)?;
             let shape = glass.shape(now);
-            assert!(shape.rect.h <= previous && shape.rect.h >= small.rect.h);
+            assert!(shape.rect.h <= previous && shape.rect.h >= small.rect.h, "frame {frame}: {previous} -> {}", shape.rect.h);
             previous = shape.rect.h;
             for (name, expected) in NAMES.into_iter().zip(glass.numbers(shape)) {
                 let mut actual = 0.0;

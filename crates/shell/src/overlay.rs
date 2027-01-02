@@ -48,6 +48,12 @@ pub struct Panel {
     pub from: Rect,
 }
 
+/// Sample the resting backdrop before revealing a new popup. Settings uses
+/// the system palette and never participates in the lens's ink probe.
+fn needs_opening_ink(what: &What, lens: bool) -> bool {
+    lens && !what.in_settings() && matches!(what, What::Menu(_) | What::Tip(_) | What::Widget(Island::Wallpaper | Island::Tray) | What::Quick(Quick::Main | Quick::Tray))
+}
+
 /// A window taken from the bar by its picture, on its way to another place.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Cargo {
@@ -490,7 +496,7 @@ impl Overlay {
                 continue;
             }
             let _ = s.glass.sync_lens(now);
-            moving |= s.glass.animating(now);
+            moving |= s.glass.animating(now) || s.frost_moving(now);
             let target = px(s.rect, self.scale);
             let visible = (s.glass.visible() || s.glass.leaving()) && s.glass.fade(now) > 0.001;
             if (visible || s.ink_deadline.is_some()) && target.w > 1.0 && target.h > 1.0 {
@@ -520,25 +526,33 @@ impl Overlay {
             }
         }
         let mut panes: Vec<Pane> = Vec::with_capacity(active.len() + 1);
-        if let Some(band) = self.band.as_ref().filter(|b| b.visible() || b.leaving()) {
+        let band = self.band.as_ref().filter(|b| b.visible() || b.leaving());
+        if let Some(band) = band {
             let _ = band.sync_lens(now);
             moving |= band.animating(now);
             let wash = st.pal.lens_wash();
-            panes.push(Pane { rect: band.shape(now).rect, radius: 0.0, fade: band.fade(now), tint: [wash.r, wash.g, wash.b, wash.a] });
+            panes.push(Pane { rect: band.shape(now).rect, radius: 0.0, fade: band.fade(now), tint: [wash.r, wash.g, wash.b, wash.a], frost: Default::default() });
         }
         for &i in &active {
             let s = &*list[i];
             if s.glass.on_band() && s.glass.settled(now) {
+                if band.is_some() {
+                    s.add_frost(&mut panes[0].frost, now, s.glass.shape(now).rect, self.scale);
+                }
                 continue;
             }
-            // The switcher gets an ink vote for its text and border, but the lens
-            // itself does not draw a pane under it; only its app-name pill is glass.
-            if matches!(s.what, What::Switcher) {
+            // The carousel's controls float separately. Leave the gaps between
+            // pictures clear, with a single refractive pane for the caption.
+            if s.what.is_switch_carousel(st) {
+                let rect = s.glass.shape(now).rect;
+                let mut frost = s.frost(now, rect, self.scale);
+                frost.standalone = true;
+                panes.push(Pane { rect, radius: 0.0, fade: s.glass.fade(now), tint: [0.0; 4], frost });
                 if let Some(pill) = st.switch_pill.get() {
                     let r = px(pill.offset(s.rect.x, s.rect.y), self.scale);
                     if r.w > 1.0 && r.h > 1.0 {
                         let wash = s.palette(st).lens_wash();
-                        panes.push(Pane { rect: r, radius: views::switcher::LABEL_H * 0.5 * self.scale, fade: 1.0, tint: [wash.r, wash.g, wash.b, wash.a] });
+                        panes.push(Pane { rect: r, radius: views::switcher::LABEL_H * 0.5 * self.scale, fade: 1.0, tint: [wash.r, wash.g, wash.b, wash.a], frost: Default::default() });
                     }
                 }
                 continue;
@@ -548,7 +562,8 @@ impl Overlay {
             // Sample the final rectangle even before starting the pop-in. Neither the default
             // wash nor the default text colour should reach the screen for a single frame.
             let fade = if s.ink_deadline.is_some() { 0.0 } else { s.glass.fade(now) };
-            panes.push(Pane { rect: sh.rect, radius: sh.radius, fade, tint: [wash.r, wash.g, wash.b, wash.a] });
+            let frost = s.glass.popup_frost(&self.style).unwrap_or_else(|| s.frost(now, sh.rect, self.scale));
+            panes.push(Pane { rect: sh.rect, radius: sh.radius, fade, tint: [wash.r, wash.g, wash.b, wash.a], frost });
         }
         let held: Vec<Option<InkTone>> = active.iter().map(|&i| list[i].held_ink()).collect();
         let drew = lens.render(&panes, self.scale, moving);
@@ -630,7 +645,7 @@ impl Overlay {
             }
             let style = match &s.what {
                 w if w.in_settings() => &self.system_style,
-                What::Switcher => &self.switch_style,
+                w if w.is_switch_carousel(st) => &self.switch_style,
                 _ => &self.style,
             };
             let scx = cx.with_pal(s.palette(st));
@@ -953,9 +968,22 @@ impl Overlay {
             (&mut self.tip, tip, grow),
         ];
         for (slot, want, anchor) in slots {
+            // The first ink sample can arrive on a later frame. Use the same
+            // pivot either way, including the click point for a context menu.
+            let pop_in = |s: &Surface, p: &Panel, r: Rect| {
+                let at = match &p.what {
+                    What::Menu(_) => (p.from.x, p.from.y),
+                    What::Widget(Island::Wallpaper) => foot(r),
+                    _ if anchor == (0.5, 0.5) => (r.cx(), r.cy()),
+                    What::Switcher => foot(r),
+                    _ => edge.turn((edge.turn(p.from.center_point()).0, edge.turn(foot(r)).1)),
+                };
+                let time = if p.what == What::Switcher { motion.popover().mul_f32(0.4) } else { motion.popover() };
+                s.glass.pop_in((at.0 * scale, at.1 * scale), time)
+            };
             let style = match want.as_ref().map(|p| &p.what) {
                 Some(w) if w.in_settings() => &self.system_style,
-                Some(What::Switcher) => &self.switch_style,
+                Some(w) if w.is_switch_carousel(st) => &self.switch_style,
                 _ => &self.style,
             };
             // A picker can replace another popover in the same slot. Do not inherit its
@@ -984,9 +1012,8 @@ impl Overlay {
                     // From one app to the next the pointer is waiting for the pictures.
                     let quick = s.what == p.what || matches!((&s.what, &p.what), (What::Windows(_), What::Windows(_)));
                     let painted = s.update(&scx, &p.what, r, dirty, if jump { None } else { motion.follow().filter(|_| quick).or(motion.panel()) });
-                    if painted.is_ok() && s.ink_deadline.is_some_and(|end| !style.lens || p.what != What::Widget(Island::Wallpaper) || s.held_ink().is_some() || Instant::now() >= end) {
-                        let at = foot(r);
-                        note(s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), motion.popover()));
+                    if painted.is_ok() && s.ink_deadline.is_some_and(|end| !needs_opening_ink(&p.what, style.lens) || s.held_ink().is_some() || Instant::now() >= end) {
+                        note(pop_in(s, &p, r));
                         s.ink_deadline = None;
                     }
                     note(painted);
@@ -1039,24 +1066,21 @@ impl Overlay {
                         *slot = Some(s);
                         continue;
                     }
-                    let at = match &p.what {
-                        What::Menu(_) => (p.from.x, p.from.y),
-                        What::Widget(Island::Wallpaper) => foot(r),
-                        _ if anchor == (0.5, 0.5) => (r.cx(), r.cy()),
-                        What::Switcher => foot(r),
-                        _ => edge.turn((edge.turn(p.from.center_point()).0, edge.turn(foot(r)).1)),
-                    };
-                    // Alt+Tab has waited already, and somebody is waiting for it.
-                    let time = if p.what == What::Switcher { motion.popover().mul_f32(0.4) } else { motion.popover() };
-                    if self.style.lens && p.what == What::Widget(Island::Wallpaper) {
+                    if needs_opening_ink(&p.what, style.lens) {
                         s.ink_deadline = Some(Instant::now() + Duration::from_millis(80));
                     } else {
-                        note(s.glass.pop_in((at.0 * self.scale, at.1 * self.scale), time));
+                        note(pop_in(&s, &p, r));
                     }
                     *slot = Some(s);
                 }
                 (Some(_), None) => {
                     let s = slot.take().unwrap();
+                    if s.ink_deadline.is_some() {
+                        // A quick hover ended before the first sample. Nothing
+                        // was shown, so there is no exit animation to retain.
+                        note(self.panels.Children().and_then(|v| v.Remove(&s.glass.root)));
+                        continue;
+                    }
                     note(match s.what {
                         What::StartFolder(_) => s.fold(motion, folder_icon),
                         _ => match source(&s.what, &self.bar) {
@@ -1072,7 +1096,7 @@ impl Overlay {
         }
         note(self.haul(st, motion, shown.cargo.as_ref(), dirty));
         if self.cargo.is_none() {
-            self.pictures(motion);
+            self.pictures(st, motion);
         }
         self.mask(st);
         failed
@@ -1203,17 +1227,15 @@ impl Overlay {
     }
     /// Live pictures of windows belong to the compositor, not to our glass, so they are placed by hand. They
     /// cannot travel with it: they go when it sets out, and come when it is there.
-    fn pictures(&mut self, motion: Motion) {
+    fn pictures(&mut self, st: &State, motion: Motion) {
         let list = self.wanted_pictures();
-        // The live switcher moves every frame while its wheel turns; follow it at once.
-        if self.sheet.as_ref().is_some_and(|s| s.what == What::Switcher) {
+        // Follow the carousel immediately. Only fitted previews are ever delayed.
+        if self.sheet.as_ref().is_some_and(|s| s.what.is_switch_carousel(st)) {
+            self.thumbs_at = None;
+            self.thumbs_for.clear();
             if list.is_empty() {
                 self.thumbs.clear();
-                self.thumbs_at = None;
-                self.thumbs_for.clear();
             } else {
-                self.thumbs_at = None;
-                self.thumbs_for.clear();
                 self.thumbs.show_cover(&list, 9.0 * self.scale);
             }
             return;
@@ -1723,11 +1745,7 @@ impl Overlay {
             self.thumbs_at = None;
             self.thumbs_for.clear();
             let list = self.wanted_pictures();
-            if self.sheet.as_ref().is_some_and(|s| s.what == What::Switcher) {
-                self.thumbs.show_cover(&list, 9.0 * self.scale);
-            } else {
-                self.thumbs.show(&list, 9.0 * self.scale);
-            }
+            self.thumbs.show(&list, 9.0 * self.scale);
         }
         soon(self.thumbs_at);
         let panels = &self.panels;
@@ -1860,6 +1878,16 @@ mod tests {
         // If the preview device is lost (`shown == false`), a refresh schedules recovery immediately.
         assert_eq!(plan_thumbs(&a, false, None, &[], t0 + Duration::from_secs(5), delay), ThumbPlan::Wait(t0 + Duration::from_secs(5) + delay));
         assert_eq!(plan_thumbs(&[], false, Some(t0 + delay), &a, t0, delay), ThumbPlan::Clear);
+    }
+    #[test]
+    fn glass_popups_wait_for_their_own_ink_and_system_menus_open_immediately() {
+        for what in [What::Menu(Menu::System), What::Tip("Notes".into()), What::Widget(Island::Tray), What::Quick(Quick::Tray), What::Widget(Island::Wallpaper)] {
+            assert!(needs_opening_ink(&what, true));
+            assert!(!needs_opening_ink(&what, false));
+        }
+        for what in [What::Menu(Menu::Language), What::Switcher, What::Start] {
+            assert!(!needs_opening_ink(&what, true));
+        }
     }
     #[test]
     fn floating_panels_leave_their_islands_in_place() {

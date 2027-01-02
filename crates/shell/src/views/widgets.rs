@@ -143,6 +143,10 @@ pub fn draw(ui: &mut Ui, w: &What) {
         Island::Disk => {
             meter_title(ui, &mut a, tr("Disks"), "");
             a.cut_top(4.0);
+            if !st.stats.disks.is_empty() {
+                let group = rect(a.x, a.y, a.w, 72.0 * st.stats.disks.len() as f32);
+                ui.frost(group.inset(-4.0, 0.0), 18.0);
+            }
             for d in &st.stats.disks {
                 let r = a.cut_top(72.0).inset(0.0, 4.0);
                 ui.card(r);
@@ -212,7 +216,7 @@ fn card(ui: &mut Ui, r: Rect, g: &Gpu) {
     level(ui, rect(q.x, q.y + 5.0, q.w, 7.0), part(g.used, g.total));
 }
 fn level(ui: &Ui, r: Rect, v: f32) {
-    ui.p.fill(r, r.h / 2.0, ui.c.track);
+    ui.highlight(r, r.h / 2.0, ui.c.track);
     ui.p.fill(rect(r.x, r.y, (r.w * v.min(1.0)).max(r.h), r.h), r.h / 2.0, load_color(&ui.c, v));
 }
 /// A load now, and how it was in the last minute.
@@ -346,7 +350,7 @@ fn weather(ui: &mut Ui, mut a: Rect) {
         ui.right(&degrees(st, d.high), r.cut_right(36.0), 12.5, 600, c.text);
         let b = rect(r.x + 10.0, r.cy() - 2.5, r.w - 14.0, 5.0);
         let k = (hi - lo).max(1.0);
-        ui.p.fill(b, 2.5, c.track);
+        ui.highlight(b, 2.5, c.track);
         ui.p.fill_gradient(rect(b.x + b.w * (d.low - lo) / k, b.y, (b.w * (d.high - d.low) / k).max(5.0), 5.0), 2.5, &[(0.0, c.accent), (1.0, c.warn)], true);
     }
 }
@@ -463,7 +467,7 @@ fn old(p: &Plan, now: i64) -> Option<String> {
 fn limit_bar(ui: &Ui, bar: Rect, w: &Window) {
     let (c, v, ai) = (&ui.c, w.used / 100.0, &ui.st.cfg.ai);
     let (shown, round) = (ai.shown(v), bar.h / 2.0);
-    ui.p.fill(bar, round, load_track(c, v));
+    ui.highlight(bar, round, load_track(c, v));
     if shown > 0.0 {
         ui.p.fill(rect(bar.x, bar.y, (bar.w * shown.min(1.0)).max(bar.h), bar.h), round, load_color(c, v));
     }
@@ -599,13 +603,14 @@ fn github(ui: &mut Ui, mut a: Rect) {
     let weeks = 24;
     let first = today.week_start(st.first_day()).add(-(weeks - 1) * 7);
     let cell = (a.w + 3.0) / weeks as f32;
+    let area = rect(a.x, a.y, a.w, 7.0 * cell);
+    ui.frost(area.inset(-6.0, -5.0), 13.0);
     for d in &st.github {
         let n = d.0.days() - first.days();
         if n >= 0 && d.0 <= today {
             ui.p.fill(rect(a.x + (n / 7) as f32 * cell, a.y + (n % 7) as f32 * cell, cell - 3.0, cell - 3.0), 3.4, level_color(&c, d.1));
         }
     }
-    let area = rect(a.x, a.y, a.w, 7.0 * cell);
     ui.spot(area, tr("Open profile"), 6.0, profile).glow = None;
 }
 fn streak(st: &State, today: Date) -> u64 {
@@ -638,6 +643,7 @@ fn screen(ui: &mut Ui, mut a: Rect) {
     ui.text(&name, rect(t.x, t.y + 35.0, t.w, 18.0), 12.5, 400, c.dim);
     t = a.cut_top(118.0);
     a.cut_top(8.0);
+    ui.frost(t.inset(-6.0, -5.0), 16.0);
     let first = day.week_start(st.first_day());
     let week: Vec<_> = (0..7).map(|i| first.add(i)).collect();
     let max = week.iter().map(|d| st.screen.total(*d)).max().unwrap_or(0).max(3600) as f32;

@@ -3,8 +3,8 @@
 use crate::state::{Act, Field, State, What};
 use crate::ui::{draw_sprite, Ctx, Drawn, Out, Spot, Sprite, Ui};
 use crate::views;
-use smooth_compose::glass::{fade, fade_late, go, scale, zoom};
-use smooth_compose::glass_ps::InkTone;
+use smooth_compose::glass::{ease_out, fade, fade_late, go, scale, zoom, OverlapKind};
+use smooth_compose::glass_ps::{Frost, InkTone};
 use smooth_compose::parts::{glide, push, soft_edges, Caret, Frame, Lens, Marquee, Verse, Wave};
 use smooth_compose::play;
 use smooth_compose::reading::reads_rtl;
@@ -14,7 +14,8 @@ use smooth_core::config::Edge;
 use smooth_core::date::Date;
 use smooth_core::start::{Target, Tile, Zone};
 use smooth_core::{rect, Rect};
-use smooth_motion::{Motion, Spring};
+use smooth_motion::{Animated, Motion, Spring};
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,6 +118,8 @@ struct Body {
     area: Rect,
     total: f32,
     scroll: f32,
+    /// Offset of the moving content in device pixels, for the backdrop shader.
+    scroll_position: Animated,
     /// What was brought into the middle last.
     centre: Option<Rect>,
     /// A finger has pushed it: when, from where, how fast, and how it comes to rest.
@@ -169,6 +172,7 @@ impl Body {
             area,
             total,
             scroll: 0.0,
+            scroll_position: Animated::new(0.0),
             centre: None,
             pushed: None,
             day,
@@ -269,7 +273,7 @@ impl Body {
         self.scroll = to;
         self.paint(cx, w, false)?;
         let spring = cx.motion.follow().filter(|_| before.is_some()).map(|s| Spring::new(s.omega * 0.6, 1.0));
-        glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
+        self.glide_scroll(cx.scale, spring)?;
         self.mark(cx.scale, spring)
     }
     fn moving_pins(&mut self, cx: &Cx, w: &What) -> Result<()> {
@@ -352,6 +356,23 @@ impl Body {
         let h = (self.area.h * self.area.h / self.total.max(1.0)).max(24.0);
         ((self.area.h - h) * self.scroll / self.limit().max(1.0), h)
     }
+    fn glide_scroll(&mut self, scale: f32, spring: Option<Spring>) -> Result<()> {
+        let y = (self.scroll * scale).round();
+        self.pushed = None;
+        self.scroll_position.go(Instant::now(), y, spring);
+        glide(&self.scroller, 0.0, -y, spring)
+    }
+    fn push_at(&self, now: Instant) -> Option<f32> {
+        let (since, from, speed, spring) = self.pushed?;
+        let elapsed = now.saturating_duration_since(since).as_secs_f32();
+        (elapsed < spring.settle(0.0005)).then(|| spring.sample(from, speed, self.scroll, elapsed).0)
+    }
+    fn scroll_at(&self, now: Instant, scale: f32) -> f32 {
+        match self.push_at(now) {
+            Some(offset) => offset * scale,
+            None => self.scroll_position.value(now),
+        }
+    }
     fn go(&mut self, cx: &Cx, w: &What, to: f32, spring: Option<Spring>) -> Result<()> {
         let to = to.clamp(0.0, self.limit());
         if to == self.scroll {
@@ -359,7 +380,7 @@ impl Body {
         }
         (self.scroll, self.pushed) = (to, None);
         self.paint(cx, w, false)?;
-        glide(&self.scroller, 0.0, -(to * cx.scale).round(), spring)?;
+        self.glide_scroll(cx.scale, spring)?;
         self.mark(cx.scale, spring)?;
         self.glimpse(cx)
     }
@@ -373,7 +394,8 @@ impl Body {
         let spring = Spring::new(speed / (to - was), 1.0);
         (self.scroll, self.pushed) = (to, Some((Instant::now(), was, speed, spring)));
         self.paint(cx, w, false)?;
-        push(&self.scroller, -(to * cx.scale).round(), -speed * cx.scale, spring)?;
+        self.scroll_position.set((to * cx.scale).round());
+        push(&self.scroller, -self.scroll_position.target(), -speed * cx.scale, spring)?;
         self.mark(cx.scale, Some(spring))?;
         self.glimpse(cx)
     }
@@ -404,7 +426,7 @@ impl Body {
     fn resume(&mut self, cx: &Cx, w: &What, at: f32) -> Result<()> {
         self.scroll = at.clamp(0.0, self.limit());
         self.paint(cx, w, false)?;
-        glide(&self.scroller, 0.0, -(self.scroll * cx.scale).round(), None)?;
+        self.glide_scroll(cx.scale, None)?;
         self.mark(cx.scale, None)
     }
 }
@@ -471,6 +493,8 @@ pub struct Page {
     root: ContainerVisual,
     above: ContainerVisual,
     chrome: Layer,
+    tabs: Option<(Frame, Frame)>,
+    entering: Cell<Option<(Instant, Duration)>>,
     size: Rect,
     body: Option<Body>,
     /// The list of the day, which scrolls apart from the other one.
@@ -508,6 +532,8 @@ impl Page {
             root,
             above,
             chrome,
+            tabs: None,
+            entering: Cell::new(None),
             size: Rect::default(),
             body: None,
             day: None,
@@ -564,7 +590,7 @@ impl Page {
                 } else if let Some(old) = was {
                     self.drop_part(&old.clip);
                     b.scroll = if old.day == day { old.scroll.clamp(0.0, b.limit()) } else { 0.0 };
-                    glide(&b.scroller, 0.0, -(b.scroll * cx.scale).round(), None)?;
+                    b.glide_scroll(cx.scale, None)?;
                 }
                 // It must be in its place before it is seen for the first time.
                 b.mark(cx.scale, None)?;
@@ -594,6 +620,7 @@ impl Page {
             glass.pin(&self.root, p.w, p.h)?;
             glass.pin(&self.above, p.w, p.h)?;
             // These are as large as the page.
+            self.drop_tabs();
             for f in [self.hover.take(), self.ring.take(), self.focus.take()].into_iter().flatten() {
                 self.drop_part(&f.visual);
             }
@@ -611,6 +638,7 @@ impl Page {
         self.chrome.paint(at.w, at.h, k, |p| {
             let mut ui = Ui::new(p, cx.st, cx.ctx);
             ui.c = cx.pal;
+            ui.slide_tabs = !cx.motion.reduced && matches!(w, What::Home | What::Clips | What::Quick(_));
             views::draw(&mut ui, w);
             out = ui.done();
         })?;
@@ -640,9 +668,33 @@ impl Page {
         Ok(())
     }
 
+    fn drop_tabs(&mut self) {
+        if let Some((track, active)) = self.tabs.take() {
+            self.drop_part(&track.visual);
+            self.drop_part(&active.visual);
+        }
+    }
+
     fn parts(&mut self, cx: &Cx, soft: bool) -> Result<()> {
         let (k, pal, kids) = (cx.scale, &cx.pal, self.root.Children()?);
         let area = (self.size.w, self.size.h);
+        // A stationary well and one gliding selection behind the labels.
+        // The list can cross-fade without disturbing either shape.
+        if let Some((r, cell)) = self.out.tabs {
+            if self.tabs.is_none() {
+                let track = Frame::new(cx.gfx, area, 0.0, pal.well)?;
+                let active = Frame::new(cx.gfx, area, 0.0, pal.raised)?;
+                kids.InsertBelow(&track.visual, &self.chrome.visual)?;
+                kids.InsertAbove(&active.visual, &track.visual)?;
+                self.tabs = Some((track, active));
+            }
+            let (track, active) = self.tabs.as_ref().unwrap();
+            let stay = track.at() == Some(px(r, k));
+            track.go(px(r, k), 12.0 * k, None, Duration::ZERO)?;
+            active.go(px(cell, k), 9.5 * k, cx.motion.follow().filter(|_| stay), Duration::ZERO)?;
+        } else {
+            self.drop_tabs();
+        }
         match self.out.ring {
             Some((r, q)) => {
                 if self.ring.is_none() {
@@ -1152,14 +1204,26 @@ impl Page {
     /// Let the glass start opening before revealing its contents.
     fn enter(&self, motion: Motion, (ax, ay): (f32, f32)) -> Result<()> {
         let into = motion.content_in();
+        let duration = into * 3;
+        self.entering.set((!duration.is_zero()).then(|| (Instant::now(), duration)));
         if !into.is_zero() {
             for v in [&self.root, &self.above] {
                 fade(v, Some(0.0), 1.0, into, motion.content_out() / 2)?;
                 v.SetCenterPoint(Vector3 { X: self.size.w * ax, Y: self.size.h * ay, Z: 0.0 })?;
-                zoom(v, Some(0.95), 1.0, into * 3)?;
+                zoom(v, Some(0.95), 1.0, duration)?;
             }
         }
         Ok(())
+    }
+    fn entry_scale(&self, now: Instant) -> f32 {
+        if let Some((start, time)) = self.entering.get() {
+            let elapsed = now.saturating_duration_since(start);
+            if elapsed < time {
+                return 0.95 + 0.05 * ease_out(elapsed.as_secs_f32() / time.as_secs_f32());
+            }
+            self.entering.set(None);
+        }
+        1.0
     }
     fn leave(&self, time: Duration) -> Result<()> {
         fade(&self.root, None, 0.0, time, Duration::ZERO)?;
@@ -1195,7 +1259,7 @@ pub struct Surface {
     /// The ink voted for this pane's backdrop; `None` until the first vote or
     /// outside adaptive glass.
     pub ink: Option<InkTone>,
-    /// Keep a new picker hidden until its first backdrop sample, with a deadline for capture failures.
+    /// Keep a new popup hidden until its first backdrop sample, with a deadline for capture failures.
     pub ink_deadline: Option<Instant>,
     /// The logical pane rect the current ink vote describes.
     ink_rect: Option<Rect>,
@@ -1215,9 +1279,12 @@ static NEXT_SURFACE: AtomicU64 = AtomicU64::new(1);
 impl Surface {
     /// `anchor`: the point that stays while the glass grows.
     pub fn new(cx: &Cx, style: &GlassStyle, overlay: (f32, f32), what: &What, r: Rect, anchor: (f32, f32)) -> Result<Surface> {
-        let glass = Glass::new(cx.gfx, overlay)?;
-        if matches!(what, What::Menu(_) | What::StartFolder(_)) {
-            glass.over()?;
+        let mut glass = Glass::new(cx.gfx, overlay)?;
+        match what {
+            What::Menu(_) => glass.over(OverlapKind::Menu)?,
+            What::Tip(_) => glass.over(OverlapKind::Tooltip)?,
+            What::StartFolder(_) => glass.over(OverlapKind::Folder)?,
+            _ => {}
         }
         glass.style(style, &cx.pal)?;
         glass.set_anchor(anchor.0, anchor.1)?;
@@ -1255,6 +1322,44 @@ impl Surface {
         match self.ink {
             Some(tone) => Palette::glass(!tone.light(), st.cfg.look.tint).with_glass_ink(1.0),
             None => st.pal,
+        }
+    }
+
+    fn frosted_lists(&self) -> impl Iterator<Item = &Body> {
+        self.page.body.iter().chain(&self.page.day).filter(|b| !b.out.frost.is_empty())
+    }
+
+    pub fn frost_moving(&self, now: Instant) -> bool {
+        self.frosted_lists().any(|b| !b.scroll_position.settled(now) || b.push_at(now).is_some())
+    }
+
+    /// Like Glass::pin, keep the page at its layout size as the pane uncovers it.
+    /// The whole root may also be zooming around the same anchor.
+    pub fn frost(&self, now: Instant, pane: Rect, scale: f32) -> Frost {
+        let mut frost = Frost::default();
+        self.add_frost(&mut frost, now, pane, scale);
+        frost
+    }
+    pub fn add_frost(&self, frost: &mut Frost, now: Instant, pane: Rect, scale: f32) {
+        if self.page.out.frost.is_empty() && self.frosted_lists().next().is_none() {
+            return;
+        }
+        let zoom = self.glass.content_scale(now) * self.page.entry_scale(now);
+        let (ax, ay) = self.glass.anchor();
+        let x = pane.x + (pane.w - self.page.size.w * zoom) * ax;
+        let y = pane.y + (pane.h - self.page.size.h * zoom) * ay;
+        let k = scale * zoom;
+        for &(r, radius) in &self.page.out.frost {
+            frost.add(r.scale(k).offset(x, y), radius * k);
+        }
+        for b in self.frosted_lists() {
+            let area = px(b.area, scale);
+            let scroll = b.scroll_at(now, scale);
+            for &(r, radius) in &b.out.frost {
+                if let Some(visible) = visible_frost(r.scale(scale), area, scroll) {
+                    frost.add(visible.scale(zoom).offset(x, y), radius * k);
+                }
+            }
         }
     }
 
@@ -1371,6 +1476,9 @@ impl Surface {
         let palette_changed = self.painted != Some(cx.pal);
         if change == views::Change::Content {
             // The chrome is painted again where it stands; only the list cross-fades.
+            if palette_changed {
+                self.page.drop_tabs();
+            }
             self.key = key;
             self.swapped = true;
             self.page.paint(cx, &self.glass, what, r, true)?;
@@ -1471,9 +1579,28 @@ fn hover_neighbors(a: Rect, r: Rect) -> bool {
     (a.w - r.w).abs() <= 1.0 && dx.min(dy) < 1.0 && dx.hypot(dy) < r.w.max(r.h) * 1.6
 }
 
+/// Clip scrolled controls to the same viewport as their labels. In particular,
+/// an action leaving a Wi-Fi list must not blur the fixed footer.
+fn visible_frost(r: Rect, area: Rect, scroll: f32) -> Option<Rect> {
+    let r = r.offset(area.x, area.y - scroll);
+    let (x, y) = (r.x.max(area.x), r.y.max(area.y));
+    let (w, h) = (r.right().min(area.right()) - x, r.bottom().min(area.bottom()) - y);
+    (w > 0.0 && h > 0.0).then(|| rect(x, y, w, h))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn action_frost_stays_inside_the_scrolling_list() {
+        let area = rect(16.0, 64.0, 352.0, 300.0);
+        let action = rect(12.0, 320.0, 120.0, 36.0);
+        assert_eq!(visible_frost(action, area, 0.0), None);
+        assert_eq!(visible_frost(action, area, 32.0), Some(rect(28.0, 352.0, 120.0, 12.0)));
+        assert_eq!(visible_frost(action, area, 90.0), Some(rect(28.0, 294.0, 120.0, 36.0)));
+        assert_eq!(visible_frost(action, area, 340.0), Some(rect(28.0, 64.0, 120.0, 16.0)));
+        assert_eq!(visible_frost(action, area, 356.0), None);
+    }
     #[test]
     fn tray_hover_slides_in_both_directions_at_110_dpi() {
         let [a, b, c] = [5.0, 37.0, 69.0].map(|x| px(rect(x, 0.0, 32.0, 32.0), 110.0 / 96.0));

@@ -484,6 +484,7 @@ impl App {
         st.battery = power::battery();
         st.claude_ready = crate::install::claude_ready();
         st.autostart = crate::install::autostart();
+        st.shortcut_installed = keys::elevated::task::installed();
         st.installed = crate::install::installed();
         media::quiet(&st.cfg.pill.quiet);
         let to = Services {
@@ -1484,16 +1485,21 @@ impl App {
     /// Move the switcher wheel one window around, wrapping and easing there.
     pub fn choose_switch(&mut self, by: isize) {
         let n = self.st.switch.len();
-        if n == 0 {
+        if n == 0 || by == 0 {
             return;
         }
-        // Hover can select a side card without sliding another card under the pointer.
-        let wheel = &mut self.st.window_wheel;
-        let delta = wheel.distance(self.st.selected, n) + by;
-        wheel.turn(delta, n, self.motion, Instant::now());
-        self.st.selected = wheel.index(n);
+        if What::Switcher.is_switch_carousel(&self.st) {
+            // Hover can select a side card without sliding another card under the pointer.
+            let wheel = &mut self.st.window_wheel;
+            let delta = wheel.distance(self.st.selected, n) + by;
+            wheel.turn(delta, n, self.motion, Instant::now());
+            self.st.selected = wheel.index(n);
+            self.after(Tick::SwitchMove, 0);
+        } else {
+            self.st.selected = (self.st.selected as isize + by).rem_euclid(n as isize) as usize;
+        }
+        self.st.pointed = None;
         self.switch_cursor = Some(self.pointer());
-        self.after(Tick::SwitchMove, 0);
         self.dirty |= topic::VIEW;
     }
 
@@ -1898,18 +1904,9 @@ impl App {
                     self.after(Tick::Cover, 300);
                 }
             }
-            Msg::Stats(s, top) => {
+            Msg::Stats { sample, top, disks, gpu } => {
                 let was = views::bar::meters(st);
-                st.cpu.push_back(s.cpu);
-                st.traffic.push_back((s.down as f32, s.up as f32));
-                st.gpu.next(s.gpus.iter().map(|g| (g.id, g.load)), 60);
-                while st.cpu.len() > 60 {
-                    st.cpu.pop_front();
-                }
-                while st.traffic.len() > 60 {
-                    st.traffic.pop_front();
-                }
-                st.stats = s;
+                st.record_stats(sample, disks, gpu);
                 if let Some(t) = top {
                     st.top = t;
                 }
@@ -1942,7 +1939,7 @@ impl App {
                 }
                 // Whatever is still in use will be asked for again.
                 if st.icons.borrow().len() > 500 {
-                    st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+                    st.icons.borrow_mut().clear();
                 }
                 st.icons.borrow_mut().insert(k, p.map(|p| Bitmap::new(p.w, p.h, p.bgra)));
                 self.dirty |= topic::ICONS;
@@ -2201,13 +2198,32 @@ impl App {
                 }
             }),
             Msg::ChosenTool(t, path) => self.set(move |c| *c.tools.slot(t) = path.clone()),
+            Msg::ShortcutSetup(result) => {
+                self.st.shortcut_busy = false;
+                self.st.shortcut_installed = keys::elevated::task::installed();
+                self.st.shortcut_error = None;
+                match result {
+                    Ok(on) => self.set(|c| c.general.elevated_switcher = on),
+                    Err(e) if !e.is_empty() => self.say(tr("That did not work"), &e),
+                    Err(_) => {}
+                }
+                // Also reconnect after a cancelled removal or a previous per-launch opt-in.
+                self.shortcut_helper();
+                self.dirty |= topic::VIEW;
+            }
+            Msg::ShortcutFailed(e) => {
+                if self.st.shortcut_installed && !self.st.shortcut_busy && self.st.cfg.general.elevated_switcher && !keys::elevated::running() {
+                    self.st.shortcut_error = Some(e);
+                    self.dirty |= topic::VIEW;
+                }
+            }
             Msg::Kept(Ok(())) => self.say(tr("The settings are saved"), ""),
             Msg::Kept(Err(e)) => self.say(tr("That did not work"), &e),
             Msg::Loaded(None) => self.say(tr("That did not work"), tr("This file does not hold settings of Smooth")),
             Msg::Loaded(Some(new)) => {
                 // Which programs start is not for a file to say that may come from somebody else.
                 self.set(|c| {
-                    let general = smooth_core::config::General { welcomed: c.general.welcomed, ..new.general.clone() };
+                    let general = smooth_core::config::General { welcomed: c.general.welcomed, elevated_switcher: c.general.elevated_switcher, ..new.general.clone() };
                     *c = Config { general, tools: std::mem::take(&mut c.tools), ..*new };
                 });
                 self.say(tr("The settings are loaded"), "");
@@ -2276,9 +2292,8 @@ impl App {
         self.st.colour(dark, accent);
         let dark = self.st.pal.dark;
         if (crate::icons::LIGHT.swap(!dark, Relaxed) == dark) | (crate::icons::ROUND.swap(round, Relaxed) != round) {
-            self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+            self.st.icons.borrow_mut().clear();
         }
-        self.tray_pictures();
     }
     /// Without transparency in Windows there is nothing to blur, and a contrast theme wants a plain background.
     fn solid(&self) -> bool {
@@ -2342,7 +2357,7 @@ impl App {
         self.st.told_on = None;
         let px = if self.screens.iter().any(|s| s.scale > 1.55) { 96 } else { 64 };
         if crate::icons::SIZE.swap(px, Relaxed) != px {
-            self.st.icons.borrow_mut().retain(|k, _| k.starts_with("tray:"));
+            self.st.icons.borrow_mut().clear();
         }
         self.restyle();
         // Both take a while to answer, and the panel that shows them should open complete.
@@ -2508,6 +2523,35 @@ impl App {
             self.volume_shown();
         }
     }
+    pub fn setup_shortcuts(&mut self, install: bool) {
+        if self.run.hands_off || self.st.shortcut_busy || install == self.st.shortcut_installed {
+            return;
+        }
+        self.st.shortcut_busy = true;
+        self.dirty |= topic::VIEW;
+        self.shortcut_helper();
+        let (link, owner) = (self.link.clone(), self.host);
+        util::thread("shortcut setup", move || {
+            let r =
+                keys::elevated::task::request(owner, install).map(|()| install).map_err(
+                    |e| {
+                        if e.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() {
+                            String::new()
+                        } else {
+                            e.message()
+                        }
+                    },
+                );
+            link.send(Msg::ShortcutSetup(r));
+        });
+    }
+
+    fn shortcut_helper(&self) {
+        let on = !self.run.trial && !self.run.hands_off && self.st.cfg.general.elevated_switcher && self.st.shortcut_installed && !self.st.shortcut_busy;
+        let link = self.link.clone();
+        keys::elevated::configure(self.host, on, move |message| link.send(Msg::ShortcutFailed(message)));
+    }
+
     fn take_keys(&self) {
         let g = &self.st.cfg.general;
         let on = !self.run.trial && !self.game;
@@ -2517,7 +2561,7 @@ impl App {
         keys::THEIR_START.store(self.st.cfg.search.windows_start, Relaxed);
         let alt_tab = !self.run.trial && g.alt_tab;
         keys::ALT_TAB.store(alt_tab, Relaxed);
-        keys::elevated::configure(self.host, !self.run.trial && !self.run.hands_off && g.elevated_switcher);
+        self.shortcut_helper();
         keys::SAME_APP.store(alt_tab && self.st.cfg.switcher.same_app, Relaxed);
         keys::VOLUME.store(on && g.media_keys, Relaxed);
         // The list of Windows does the job when ours has nothing to show.
@@ -2548,7 +2592,7 @@ impl App {
             tray::stop();
             self.tray_hover.end();
             taskbar::give_back(Duration::ZERO);
-            self.st.tray.clear();
+            self.st.set_tray(vec![]);
             self.st.badges.clear();
             self.st.progress.clear();
         }
@@ -3146,6 +3190,7 @@ impl App {
                     self.st.drafts.insert(f, TextBox::new(t));
                 }
                 self.st.autostart = crate::install::autostart();
+                self.st.shortcut_installed = keys::elevated::task::installed();
                 self.st.claude_ready = crate::install::claude_ready();
             }
             _ => {}
@@ -3518,18 +3563,6 @@ impl App {
         }
     }
 
-    /// Programs draw them for the taskbar of Windows, sometimes only in black or only in white.
-    fn tray_pictures(&self) {
-        let mut icons = self.st.icons.borrow_mut();
-        icons.retain(|k, _| !k.starts_with("tray:"));
-        for (i, t) in self.st.tray.iter().enumerate() {
-            let b = t.image.as_ref().map(|p| {
-                let lit = if self.st.pal.dark { os::image::for_dark(p) } else { os::image::for_light(p) };
-                Bitmap::new(p.w, p.h, lit.map_or_else(|| p.bgra.clone(), |l| l.bgra))
-            });
-            icons.insert(format!("tray:{i}"), b);
-        }
-    }
     fn tray(&mut self, e: tray::Event) {
         match e {
             tray::Event::Icons(mut v) => {
@@ -3540,9 +3573,8 @@ impl App {
                 let blank = |i: &tray::Icon| i.image.as_ref().is_some_and(|p| p.bgra.iter().all(|b| *b == 0));
                 let seen = |i: &tray::Icon| self.st.tray.iter().any(|o| (o.hwnd, o.uid) == (i.hwnd, i.uid) && !blank(o));
                 let gone: Vec<_> = v.iter().filter(|i| i.available() && blank(i) && seen(i)).cloned().collect();
-                self.st.tray = v;
+                self.st.set_tray(v);
                 gone.into_iter().for_each(|i| self.blank(i));
-                self.tray_pictures();
                 self.dirty |= topic::TRAY;
             }
             tray::Event::Badges(all) => {
@@ -3839,8 +3871,12 @@ impl App {
         if g(&was) != g(&now) {
             self.take_over();
             self.look_around();
-        } else if was.pill.changes != now.pill.changes {
+        } else if was.pill.changes != now.pill.changes || was.switcher.same_app != now.switcher.same_app {
             self.take_keys();
+        }
+        if was.switcher.layout != now.switcher.layout && !self.switch_all.is_empty() {
+            self.st.pointed = None;
+            self.snap_switch();
         }
         if !now.alerts.shots || !now.feeds.clipboard {
             self.drop_shot();
@@ -4017,7 +4053,7 @@ impl App {
         self.quit = true;
     }
     fn leave(&mut self) {
-        keys::elevated::configure(self.host, false);
+        keys::elevated::configure(self.host, false, |_| {});
         self.end_peek();
         wins::let_banner();
         // From now on nobody is told that this copy is running, so another one can take its place.

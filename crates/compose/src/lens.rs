@@ -8,7 +8,7 @@
 //! transparency off), `Lens::new` returns `None` and the shell keeps its
 //! compositor material.
 
-use crate::glass_ps::{GlassPs, InkTone, Look};
+use crate::glass_ps::{Frost, GlassPs, InkTone, Look};
 use smooth_shapes::{rect, Rect};
 use std::cell::Cell;
 use std::sync::OnceLock;
@@ -64,12 +64,13 @@ pub struct Lens {
 }
 
 /// One pane in a lens frame: where it is, its corner radius, its opacity and its wash.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Pane {
     pub rect: Rect,
     pub radius: f32,
     pub fade: f32,
     pub tint: [f32; 4],
+    pub frost: Frost,
 }
 
 impl Lens {
@@ -191,12 +192,22 @@ impl Lens {
             return false;
         }
         // A dirty key: any shape moved, any tint or scale changed.
-        let mut key: Vec<u64> = Vec::with_capacity(panes.len() * 10 + 2);
+        let patches: usize = panes.iter().map(|p| p.frost.patches().len()).sum();
+        let mut key: Vec<u64> = Vec::with_capacity(panes.len() * 12 + patches * 5 + 2);
         for pane in panes {
             let r = &pane.rect;
             key.extend([r.x.to_bits() as u64, r.y.to_bits() as u64, r.w.to_bits() as u64, r.h.to_bits() as u64, pane.radius.to_bits() as u64, pane.fade.to_bits() as u64]);
             for v in pane.tint {
                 key.push(v.to_bits() as u64);
+            }
+            let popup = pane.frost.popup_shadow[3] > 0.0;
+            key.push(pane.frost.standalone as u64 | ((popup as u64) << 1));
+            if popup {
+                key.extend(pane.frost.popup_shadow.map(|v| v.to_bits() as u64));
+            }
+            key.push(pane.frost.patches().len() as u64);
+            for &(r, radius) in pane.frost.patches() {
+                key.extend([r.x, r.y, r.w, r.h, radius].map(|v| v.to_bits() as u64));
             }
         }
         key.push(scale.to_bits() as u64);
@@ -237,7 +248,7 @@ impl Lens {
             let blend = ((css_min - 60.0) / 60.0).clamp(0.0, 1.0);
             look.bezel += (Look::liquid(pane.tint).bezel - look.bezel) * blend * blend * (3.0 - 2.0 * blend);
             look.fade = pane.fade.clamp(0.0, 1.0);
-            let _ = self.ps.draw_shape(&backbuffer, self.buffer, (pane.rect.x, pane.rect.y, pane.rect.w, pane.rect.h), pane.radius, scale, &look);
+            let _ = self.ps.draw_shape(&backbuffer, self.buffer, (pane.rect.x, pane.rect.y, pane.rect.w, pane.rect.h), pane.radius, scale, &look, &pane.frost);
         }
         self.ps.unbind();
         drop(backbuffer);

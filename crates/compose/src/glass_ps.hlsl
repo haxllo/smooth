@@ -31,7 +31,7 @@ cbuffer CB : register(b0)
     float4 uC;      // x: contrast  y: rim gain  z: rimWidth px  w: shade (inner dark line)
     float4 uD;      // x: light angle deg  y: outer shadow opacity at the outline (0 = none)  z: shadow offset down CSS px  w: how far the shadow reaches, CSS px
     float4 uTint;   // rgb, a
-    float4 uPass;   // down pass: xy source texel size, zw output size. Glass pass: x = in motion.
+    float4 uPass;   // down pass: xy source texel size, zw output size. Glass: x = moving, y = frost patches in uLens, z = patches only.
     float4 uExt;    // x: non-finite check 0/1  y: debug 0 = normal, 1 = write raw offsets, 2 = no rim shift (zoom term only)  z: region pad px
                     // w: 1 = point sampling of the sharp backdrop (what the screenshot shows), 0 = bilinear
     float4 uSub;    // xy: shift of the glass centre from the window centre, device px (sub pixel placement; also where a SHAPE sits inside a larger window)
@@ -48,6 +48,7 @@ cbuffer CB : register(b0)
     float4 uClassic; // x = rounded corner join, y = unfolded shoulder, z = adaptive binary ink, w = liquid shell
     float4 uLiquid;  // xy = explicit liquid shoulder width and optical corner radius in CSS px (0 = derive from the sheet)
     float4 uFade;    // x = whole-surface opacity (directional reveal/reverse fade)
+    float4 uPopupShadow; // xy = drop in device px, z = strength, w = reach in device px (positive for menus and tips)
 };
 
 static const float IOR = 1.5;                                  // refraction index, constant in all three modes
@@ -325,6 +326,25 @@ float BoxDist(float2 p, float2 c, float2 h)
     return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0);
 }
 
+// Use the same geometry as an inner lens but only vary the mip level.
+// Soften just inside the painted edge. Never blur the foreground itself.
+float InsetFrost(float2 pos)
+{
+    float coverage = 0.0;
+    [loop] for (uint i = 0; i < (uint)uPass.y; ++i)
+    {
+        float4 b = uLens[i];
+        if (all(abs(pos - b.xy) < b.zw))
+        {
+            float r = uLens[2 * MAX_LENSES + i].x;
+            float depth = r - BoxDist(pos, b.xy, b.zw - r);
+            coverage = max(coverage, smoothstep(0.0, 2.0 * uShape.w, depth));
+            if (coverage == 1.0) break;
+        }
+    }
+    return coverage;
+}
+
 // base: premultiplied colour so far.
 float4 ApplyLens(uint i, float4 base, float2 pos)
 {
@@ -569,6 +589,14 @@ float2 LensOffset(float2 p, float2 h, float r, float2 n, float rim)
 float4 PSGlass(float4 pos : SV_Position) : SV_Target
 {
     const float s = uShape.w;
+    // Freestanding controls over the desktop have no pane, tint, rim or shadow.
+    [branch] if (uPass.z > 0.5)
+    {
+        float alpha = InsetFrost(pos.xy) * saturate(uFade.x);
+        if (alpha <= 0.0) discard;
+        float3 rgb = tA.SampleLevel(sLin, pos.xy / uWin.zw, SigmaToLod(16.0 * s)).rgb;
+        return float4(rgb * alpha, alpha);
+    }
     float2 pw = pos.xy - uWin.xy * 0.5 - uSub.xy;   // device px from the centre
     float2 p = pw / s;                              // CSS px
     float2 h = uShape.xy;
@@ -642,14 +670,20 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
     float glim = 48.0 / max(48.0, major);           // a jump of the normal (a seam) must not smear the whole pyramid in
     gx *= glim; gy *= glim; major *= glim;
 
-    // STEP 7: outer drop shadow, for a glass that is a shape inside a larger transparent window (a dock island; an ordinary window has the
-    // system's own). The shape moved down by uD.z px; d2 is the distance of this pixel from that outline (negative inside it). The shadow
-    // is uD.y (the opacity AT the outline) up to the outline and falls to nothing over uD.w px outside it, along a smoothstep, so it has no
-    // visible edge at either end. It is only ever drawn outside the glass: (1 - cov) takes it off the covered pixels, so the glass is as
-    // clear as without it. With uD.y = 0 (everything but a dock island) none of this runs. Mirrored on the CPU by `Shadow::alpha` (tests).
+    // STEP 7: keep the shadow outside the glass, including at partially covered corners.
+    bool popup = uPopupShadow.w > 0.0;
     float sh = 0.0;
-    // (a real branch: left to itself the compiler flattens it and every pixel of an ordinary window pays for the shadow's maths)
-    [branch] if (uD.y > 0.0)
+    [branch] if (popup)
+    {
+        // Solid's soft falloff and tight contact shadow (glass.rs, shadow_pixels).
+        // Evaluate them on the moving outline so short tips keep their own radius.
+        float2 unused;
+        float d = ShapeDist(pE - uPopupShadow.xy / s, h, r, unused) * s / uPopupShadow.w;
+        float wide = saturate(0.88 - d);
+        float tight = saturate(1.0 - d / 0.22);
+        sh = saturate((0.62 * wide * wide * wide + 0.30 * tight * tight) * uPopupShadow.z) * (1.0 - cov);
+    }
+    else if (uD.y > 0.0)
     {
         float2 n2;
         float d2 = ShapeDist(pE - float2(0.0, uD.z), h, r, n2);
@@ -690,10 +724,13 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
         float disp = (travelDip > 1e-4) ? sep_px / (travelDip * s) : 0.0;
         float3 k = float3(1.0 + disp, 1.0, 1.0 - disp);
         float3 c;
-        [branch] if (uPass.x > 0.5)
+        // Reuse the pane's exact rounded contour through resize and zoom.
+        float frost = popup ? smoothstep(3.0, 5.0, DE) : InsetFrost(pos.xy);
+        [branch] if (uPass.x > 0.5 || frost > 0.0)
         {
             // Keep the same displacement and lighting. Read the prepared frost
             // once per pixel instead of splitting three nearly identical rays.
+            lod = lerp(lod, SigmaToLod(16.0 * s), frost);
             c = tA.SampleLevel(sLin, q0 / uWin.zw, max(lod, log2(max(major, 1.0)) - 1.0)).rgb;
         }
         else if (uExt.w > 0.5 && lod < 0.001)
@@ -818,8 +855,10 @@ float4 PSGlass(float4 pos : SV_Position) : SV_Target
             // like the classic squared Gaussian.
             float lineWeight = exp(-pow(abs(Dd) / lineW, 1.6)) * aa;
             float3 lightColor = lerp(float3(1, 1, 1), c, 0.34);
-            c = lerp(c, lightColor, glint * (0.76 * lineWeight + 0.18 * arc));
-            shade = 0.19 * (1.0 - glint) * lineWeight;
+            // The foreground popup has a continuous stroke. Keep its bevel subtle.
+            float bevel = popup ? 0.35 : 1.0;
+            c = lerp(c, lightColor, bevel * glint * (0.76 * lineWeight + 0.18 * arc));
+            shade = bevel * 0.19 * (1.0 - glint) * lineWeight;
             alpha = soft * aa * uC.y;
         }
         c = lerp(c, float3(1, 1, 1), alpha);

@@ -3,6 +3,27 @@
 What is under a version here becomes the text of its release, and what the program shows before it updates. So it is written for
 those who use Smooth: what they will notice, in plain words.
 
+## 0.7.2
+
+This is the first release of the haxllo/smooth fork, based on Smooth 0.7.1. Download it once from this fork.
+Future update checks in this build use haxllo/smooth.
+
+### New
+
+- The Glass theme adapts text and supported app icons to the background behind each panel.
+  Menus, tooltips, search fields, charts and highlighted controls have a frosted finish.
+- Choose a wallpaper folder, browse its images and videos in the centered carousel, or import a file from another folder.
+  A circular reveal sweeps down the screen when the wallpaper changes.
+- Alt+Tab offers a live carousel and a grid. Type to filter windows, press 1–9 to jump, or click × to close a window.
+- An optional shortcut helper lets Win and Alt+Tab work over administrator windows. Install it under Settings → Shortcuts
+  and approve it once. Smooth itself runs with normal permissions.
+
+### Fixed
+
+- Tray icons follow the background of the dock or panel where they appear. Colored status dots keep their colors.
+- Glass menus and tooltips wait for their first text color before opening, with a continuous thin border and a deeper shadow.
+- Large panels close more smoothly, and opening Start keeps the disk and Show Desktop buttons stable.
+
 ## 0.7.1
 
 ### Fixed

@@ -76,6 +76,7 @@ pub fn draw(ui: &mut Ui) {
         a.cut_top(16.0);
         let h = places(ui.p.shared(), r, a.w).1;
         if h > 0.0 {
+            ui.frost(a.inset(-8.0, -8.0), 16.0);
             ui.out.body = Some((a, h));
         }
         if !u.busy() {
@@ -95,6 +96,7 @@ pub fn draw(ui: &mut Ui) {
     if let Some((v, label)) = part {
         // The button has become as wide as the work is long, and fills up.
         let r = foot;
+        ui.frost(r, 14.0);
         let done = r.w * v;
         for (x, w, back, ink) in [(done, r.w - done, c.track, c.text), (0.0, done, c.accent, c.on_accent)] {
             ui.p.clip(rect(r.x + x, r.y, w, r.h));

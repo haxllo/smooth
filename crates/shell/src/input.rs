@@ -243,7 +243,9 @@ impl App {
                         self.feel(n, slot, place, None);
                         self.point(n, None);
                         self.grab = Grab::Tray;
-                        self.st.tray_drag = Some(TrayDrag { key, pinned: slot == Slot::Bar(Island::Tray), to: TrayDrop::Keep });
+                        let palette = self.screens[n].surface(slot).map_or(self.st.pal, |s| s.palette(&self.st));
+                        let picture = self.st.tray.iter().position(|t| t.pin_key == key).and_then(|i| self.st.tray_picture(i, &palette));
+                        self.st.tray_drag = Some(TrayDrag { key, picture, pinned: slot == Slot::Bar(Island::Tray), to: TrayDrop::Keep });
                         self.dirty |= topic::TRAY;
                         self.drag_tray();
                     }
@@ -304,10 +306,9 @@ impl App {
         let (sx, sy) = self.last;
         let on = self.screens.iter().find(|s| (s.m.x..s.m.x + s.m.w).contains(&sx) && (s.m.y..s.m.y + s.m.h).contains(&sy));
         let to = on.map_or(TrayDrop::Keep, |s| s.tray_drop(&self.st, s.desktop_point(sx, sy), &d.key, d.pinned));
-        let picture = self.st.tray.iter().position(|t| t.pin_key == d.key).and_then(|i| self.st.icon(&format!("tray:{i}")));
-        if let Some(b) = picture {
+        if let Some(b) = &d.picture {
             for s in &mut self.screens {
-                let _ = s.hold(self.motion, &b, (24.0, 24.0), self.last, 0.0);
+                let _ = s.hold(self.motion, b, (24.0, 24.0), self.last, 0.0);
             }
         }
         // The one that has made room is under the pointer now, and is not asked to go back.
@@ -2003,7 +2004,12 @@ impl App {
             VK_ESCAPE => return self.end_switch(true),
             VK_LEFT => return self.choose(-1),
             VK_RIGHT => return self.choose(1),
-            VK_UP | VK_DOWN => return self.choose(if k == VK_UP { -1 } else { 1 }),
+            VK_UP | VK_DOWN => {
+                if let Some(screen) = self.screen(self.switch_on) {
+                    self.choose(crate::views::switcher::vertical_step(&self.st, screen.ctx, k == VK_DOWN));
+                }
+                return;
+            }
             VK_DELETE => {
                 if let Some(h) = self.st.switch.get(self.st.selected).copied() {
                     self.close_window(h);

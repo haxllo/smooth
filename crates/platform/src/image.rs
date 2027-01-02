@@ -258,6 +258,11 @@ fn exchange(p: &Pixels) -> Pixels {
     for q in out.bgra.as_chunks_mut::<4>().0 {
         let (most, least) = (q[0].max(q[1]).max(q[2]) as i32, q[0].min(q[1]).min(q[2]) as i32);
         let a = (q[3] as i32).max(most);
+        // A monochrome tray glyph can carry a coloured status dot. Exchanging
+        // its brightness would also change the dot, especially on dark reds.
+        if (most - least) * 6 > a {
+            continue;
+        }
         for c in &mut q[..3] {
             *c = (*c as i32 + a - most - least) as u8;
         }

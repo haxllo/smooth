@@ -767,6 +767,7 @@ impl App {
             }
             Act::Here => jobs::here(&self.link),
             Act::Set(f) => self.set(|c| f(c)),
+            Act::ShortcutSetup(on) => self.setup_shortcuts(on),
             Act::Autostart(on) => {
                 if let Err(e) = crate::install::set_autostart(on) {
                     self.say(tr("That did not work"), &e.message());

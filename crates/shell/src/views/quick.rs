@@ -48,13 +48,21 @@ pub(super) fn toggle_hidden(key: String) -> Act {
     Act::Set(Rc::new(move |cfg| cfg.bar.toggle_tray_hidden(&key)))
 }
 
+fn tray_picture(ui: &Ui, i: usize, r: Rect) {
+    if ui.p.sees(r) {
+        if let Some(b) = ui.st.tray_picture(i, &ui.c) {
+            ui.p.image_fit(&b, r, 1.0);
+        }
+    }
+}
+
 pub(super) fn tray_icon(ui: &mut Ui, i: usize, q: Rect) {
     let (tip, key) = (tray_label(ui.st, i), ui.st.tray[i].pin_key.clone());
     if ui.st.tray_drag.as_ref().is_some_and(|d| d.key == key) {
         // It hangs on the pointer, and this is where it would go.
-        ui.p.fill(q.center(26.0, 26.0), 9.0, ui.c.track);
+        ui.highlight(q.center(26.0, 26.0), 9.0, ui.c.track);
     } else {
-        ui.picture(&IconRef::File(format!("tray:{i}")), q.center(16.0, 16.0));
+        tray_picture(ui, i, q.center(16.0, 16.0));
     }
     let s = ui.spot(q, &tip, 11.0, Act::Tray(i));
     s.alt = Act::TrayMenu(i);
@@ -74,6 +82,37 @@ fn across(n: usize) -> usize {
         return n.max(1);
     }
     (3..=6usize).filter(|c| (2..*c).contains(&n.div_ceil(*c))).min_by_key(|c| (n.next_multiple_of(*c) - n, n.div_ceil(*c))).unwrap_or(6)
+}
+#[test]
+fn pinned_and_overflow_icons_can_have_opposite_tones_on_one_screen() {
+    use crate::ui::tests::{screen, state, Easel};
+    use smooth_core::color::Palette;
+    use smooth_core::config::Island;
+    let easel = Easel::new();
+    let mut st = state();
+    st.pal = Palette::glass(false, 0.6);
+    let ctx = screen(1080.0);
+    let icon = |key: &str| {
+        let mut t = smooth_platform::tray::Icon::default();
+        t.pin_key = key.to_string();
+        t.image = Some(smooth_platform::image::Pixels { w: 16, h: 16, bgra: [0, 0, 0, 255].repeat(256) }.into());
+        t
+    };
+    st.set_tray(vec![icon("pinned"), icon("overflow")]);
+    st.cfg.bar.tray_pins = vec!["pinned".into()];
+    st.cfg.bar.tray_arrow = true;
+    for (pinned, dark) in [(true, true), (false, false), (false, true), (true, false)] {
+        let (_, pixels) = easel.paint(&st, ctx, (96.0, 56.0), |ui| {
+            ui.c = Palette::glass(dark, 0.6);
+            if pinned {
+                super::bar::draw(ui, Island::Tray);
+            } else {
+                tray_panel(ui);
+            }
+        });
+        let expected = if dark { [255; 4] } else { [0, 0, 0, 255] };
+        assert!(pixels.chunks_exact(4).filter(|p| *p == expected).count() >= 14 * 14, "pinned={pinned}, dark={dark}");
+    }
 }
 #[test]
 fn icons_behind_the_arrow_take_no_more_room_than_they_need() {
@@ -491,6 +530,9 @@ fn main(ui: &mut Ui, mut a: Rect) {
     let all = small_height(st);
     let mut area = a.cut_top(all.min((a.h - drives_height(st) - foot_height(st)).max(SMALL.1)));
     if st.mixer {
+        let mut group = area;
+        group.cut_bottom(8.0);
+        ui.frost(group.inset(-4.0, -2.0), 16.0);
         ui.text(label, area.cut_top(28.0).inset(4.0, 0.0), 12.5, 600, c.dim);
         area.cut_bottom(12.0);
         ui.out.body = Some((area, session_height(st)));
@@ -723,7 +765,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
                     ui.icon_button(row.cut_right(28.0).center(28.0, 28.0), g::HIDE, tr("Hide this icon"), toggle_hidden(key)).tip = Some(tr("Hide this icon").into());
                     row.cut_right(6.0);
                 }
-                ui.picture(&IconRef::File(format!("tray:{i}")), row.cut_left(22.0).center(16.0, 16.0));
+                tray_picture(ui, i, row.cut_left(22.0).center(16.0, 16.0));
                 row.cut_left(10.0);
                 ui.text(&label, row, 13.0, 500, if hidden { c.dim } else { c.text });
             }
@@ -814,6 +856,7 @@ pub fn body(ui: &mut Ui, q: Quick) {
                 choice(ui, r, &d.name, d.id == st.sound.device, Act::Output(d.id.clone()));
             }
             a.cut_top(12.0);
+            ui.frost(a, 16.0);
             part(ui, a.cut_top(28.0), tr("Apps"), "ms-settings:apps-volume");
             a.cut_top(4.0);
             sessions(ui, a);
@@ -902,7 +945,7 @@ fn sessions(ui: &mut Ui, mut a: Rect) {
         let line = r.cut_top(18.0);
         let v = if s.muted { 0.0 } else { s.volume };
         let b = rect(line.x, line.cy() - 3.0, line.w, 6.0);
-        ui.p.fill(b, 3.0, c.track);
+        ui.highlight(b, 3.0, c.track);
         ui.p.fill(rect(b.x, b.y, (b.w * v).max(6.0), 6.0), 3.0, c.accent);
         ui.p.circle(b.x + 6.0 + (b.w - 12.0) * v, b.cy(), 7.0, c.accent.mix(c.text, 0.35));
         let s = ui.spot(line, &name, 0.0, Act::Slide(Slide::App(s.exe.clone())));
@@ -916,6 +959,84 @@ fn sessions(ui: &mut Ui, mut a: Rect) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn quick_tiles_have_frost_before_any_hover() {
+        use crate::ui::tests::{screen, state, Easel};
+        let easel = Easel::new();
+        let mut st = state();
+        st.cfg.quick.tiles = Tile::ALL.to_vec();
+        st.net.wifi = Some(true);
+        st.net.bluetooth = Some(false);
+        let ctx = screen(1080.0);
+        let panel = |st: &State| easel.paint(st, ctx, size(st, ctx, Quick::Main), |ui| draw(ui, Quick::Main));
+        for dark in [false, true] {
+            st.rtl = dark;
+            st.pal = smooth_core::color::Palette::glass(dark, 0.6);
+            let (out, pixels) = panel(&st);
+            let mut tiles = 0;
+            for s in &out.spots {
+                let radius = if s.r.h == WIDE.1 && s.r.w > 100.0 {
+                    17.0
+                } else if s.r.h == SMALL.1 && s.role != Role::Toggle(true) {
+                    15.0
+                } else {
+                    continue;
+                };
+                assert!(out.frost.contains(&(s.r, radius)), "{}", s.label);
+                tiles += 1;
+            }
+            assert!(tiles > 8);
+            st.pal.glass = false;
+            let (original, before) = panel(&st);
+            assert!(original.frost.is_empty());
+            assert!(before == pixels);
+        }
+    }
+    #[test]
+    fn wifi_actions_keep_their_frost_while_scanning() {
+        use crate::ui::tests::{screen, state, Easel};
+        let easel = Easel::new();
+        let mut st = state();
+        st.net.wifi = Some(true);
+        st.net.blocked = true;
+        let ctx = screen(1080.0);
+        let draw_wifi = |st: &State| easel.paint(st, ctx, size(st, ctx, Quick::Wifi), |ui| draw(ui, Quick::Wifi));
+        for rtl in [false, true] {
+            st.rtl = rtl;
+            for scanning in [false, true] {
+                st.net.scanning = scanning;
+                st.pal = smooth_core::color::Palette::glass(true, 0.6);
+                let (out, frosted) = draw_wifi(&st);
+                for name in [if scanning { "Refreshing…" } else { "Refresh" }, "Network settings", "Open settings"] {
+                    let button = out.spots.iter().find(|s| s.label == tr(name)).unwrap();
+                    assert!(out.frost.contains(&(button.r, 14.0)), "{name}");
+                }
+                st.pal.glass = false;
+                let (plain, original) = draw_wifi(&st);
+                assert!(plain.frost.is_empty());
+                assert!(frosted == original);
+            }
+        }
+    }
+    #[test]
+    fn wifi_actions_in_a_long_list_have_separate_frost_from_the_footer() {
+        use crate::ui::tests::{screen, state, Easel};
+        let easel = Easel::new();
+        let mut st = state();
+        st.pal = smooth_core::color::Palette::glass(false, 0.6);
+        st.net.wifi = Some(true);
+        st.net.networks = (0..12).map(|i| Wifi { ssid: i.to_string(), connected: i == 9, known: true, ..Default::default() }).collect();
+        st.wifi_open = Some("9".into());
+        let ctx = screen(1080.0);
+        let panel = easel.draw(&st, ctx, size(&st, ctx, Quick::Wifi), |ui| draw(ui, Quick::Wifi));
+        let (area, total) = panel.body.unwrap();
+        let list = easel.draw(&st, ctx, (area.w, total), |ui| body(ui, Quick::Wifi));
+        assert_eq!(list.frost.len(), 2);
+        for name in ["Disconnect", "Forget"] {
+            let button = list.spots.iter().find(|s| s.label == tr(name)).unwrap();
+            assert!(button.r.y > area.h && list.frost.contains(&(button.r, 14.0)));
+        }
+    }
     #[test]
     fn every_paired_device_answers_a_click() {
         let look = smooth_platform::util::SystemLook { dark: true, transparency: true, animations: true, h24: true, language: "en", accent: None };

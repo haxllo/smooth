@@ -22,7 +22,7 @@ use smooth_core::usage::Plan;
 use smooth_core::Rect;
 use smooth_platform as os;
 use smooth_platform::image::Pixels;
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -63,6 +63,11 @@ pub enum What {
 }
 
 impl What {
+    /// Only the carousel floats directly on the desktop and crops its previews.
+    pub fn is_switch_carousel(&self, st: &State) -> bool {
+        *self == Self::Switcher && st.cfg.switcher.layout == smooth_core::config::SwitcherLayout::Carousel
+    }
+
     /// These menus are part of Settings even when they outlive the sheet during dismissal.
     pub fn in_settings(&self) -> bool {
         use Menu::*;
@@ -400,6 +405,7 @@ pub enum Act {
     Here,
     Set(Change),
     Autostart(bool),
+    ShortcutSetup(bool),
     /// Copy this program to the user's programs and go on from there.
     Install,
     /// Write the settings into a file of the user's choice, or take them from one.
@@ -596,9 +602,31 @@ pub enum Pill {
 /// Start, end, title, place, number of an own event, address of its video call.
 pub type Entry = (i64, i64, String, String, Option<usize>, Option<String>);
 
+/// The same notification-area icon may appear on light and dark panes at once.
+/// Coloured icons share a single bitmap and GPU upload.
+struct TrayPicture {
+    on_light: Rc<Bitmap>,
+    on_dark: Rc<Bitmap>,
+}
+
+impl TrayPicture {
+    fn new(p: &Pixels) -> Self {
+        let original = Bitmap::new(p.w, p.h, p.bgra.clone());
+        if let Some(lit) = os::image::for_dark(p) {
+            Self { on_light: original, on_dark: Bitmap::new(p.w, p.h, lit.bgra) }
+        } else if let Some(dim) = os::image::for_light(p) {
+            Self { on_light: Bitmap::new(p.w, p.h, dim.bgra), on_dark: original }
+        } else {
+            Self { on_light: original.clone(), on_dark: original }
+        }
+    }
+}
+
 /// A tray icon on the pointer. The settings change when it is let go.
 pub struct TrayDrag {
     pub key: String,
+    /// Keep the tone of the pane it was picked up from.
+    pub picture: Option<Rc<Bitmap>>,
     /// Taken from the bar, not from a panel.
     pub pinned: bool,
     pub to: TrayDrop,
@@ -732,6 +760,7 @@ pub struct State {
     /// How bright the panel is in percent, if Windows tells.
     pub bright: Option<u8>,
     pub tray: Vec<os::tray::Icon>,
+    tray_pictures: Vec<OnceCell<TrayPicture>>,
     pub tray_drag: Option<TrayDrag>,
 
     pub weather: Option<Weather>,
@@ -814,6 +843,9 @@ pub struct State {
     pub told_on: Option<isize>,
     pub claude_ready: bool,
     pub autostart: bool,
+    pub shortcut_installed: bool,
+    pub shortcut_busy: bool,
+    pub shortcut_error: Option<String>,
     /// This is the copy that `--install` made.
     pub installed: bool,
     /// How far the settings were moved from the middle of the screen.
@@ -977,6 +1009,7 @@ impl State {
             keys: None,
             bright: None,
             tray: vec![],
+            tray_pictures: vec![],
             tray_drag: None,
             weather: None,
             forecast: 0,
@@ -1035,6 +1068,9 @@ impl State {
             told_on: None,
             claude_ready: false,
             autostart: false,
+            shortcut_installed: false,
+            shortcut_busy: false,
+            shortcut_error: None,
             installed: false,
             settings_at: (0.0, 0.0),
         }
@@ -1303,6 +1339,23 @@ impl State {
             id.to_string()
         }
     }
+    pub fn set_tray(&mut self, tray: Vec<os::tray::Icon>) {
+        // Windows sends the whole list for one change. The tray host reuses
+        // the pixel buffer until the icon actually changes, including badges.
+        self.tray_pictures.resize_with(tray.len(), OnceCell::new);
+        for ((old, new), picture) in self.tray.iter().zip(&tray).zip(&mut self.tray_pictures) {
+            if !old.image.as_ref().zip(new.image.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)) {
+                picture.take();
+            }
+        }
+        self.tray = tray;
+    }
+    pub fn tray_picture(&self, i: usize, palette: &Palette) -> Option<Rc<Bitmap>> {
+        let source = self.tray.get(i)?.image.as_deref()?;
+        let picture = self.tray_pictures.get(i)?.get_or_init(|| TrayPicture::new(source));
+        Some(if palette.dark { picture.on_dark.clone() } else { picture.on_light.clone() })
+    }
+
     /// The pinned tray icons, as they would be if the one on the pointer were let go now.
     pub fn tray_pins(&self) -> Vec<usize> {
         let mut bar = std::borrow::Cow::Borrowed(&self.cfg.bar);
@@ -1311,6 +1364,28 @@ impl State {
         }
         let of = |key: &String| (0..self.tray.len()).filter(|i| self.tray[*i].available() && self.tray[*i].pin_key == *key).collect::<Vec<_>>();
         bar.tray_pins.iter().flat_map(of).collect()
+    }
+    /// A panel may push a meter off the bar, pausing its sampler. Keep its last
+    /// reading for layout until it is sampled again, even if the next real
+    /// reading is empty. Otherwise the narrower placeholder can bring it back.
+    pub fn record_stats(&mut self, mut sample: os::stats::Stats, disks: bool, gpu: bool) {
+        if !disks {
+            sample.disks = std::mem::take(&mut self.stats.disks);
+        }
+        if gpu {
+            self.gpu.next(sample.gpus.iter().map(|g| (g.id, g.load)), 60);
+        } else {
+            sample.gpus = std::mem::take(&mut self.stats.gpus);
+        }
+        self.cpu.push_back(sample.cpu);
+        self.traffic.push_back((sample.down as f32, sample.up as f32));
+        while self.cpu.len() > 60 {
+            self.cpu.pop_front();
+        }
+        while self.traffic.len() > 60 {
+            self.traffic.pop_front();
+        }
+        self.stats = sample;
     }
     /// The names of the graphics cards. Two of the same model cannot be told apart.
     pub fn cards(&self) -> Vec<&str> {
@@ -1581,6 +1656,19 @@ pub mod tests {
         st
     }
     #[test]
+    fn paused_gpu_keeps_its_width_without_inventing_history() {
+        use os::stats::{Gpu, Stats};
+        let mut st = with(vec![]);
+        let card = Gpu { id: 7, load: 0.4, ..Default::default() };
+        st.record_stats(Stats { gpus: vec![card.clone()], ..Default::default() }, false, true);
+        st.record_stats(Stats { cpu: 0.8, ..Default::default() }, true, false);
+        assert_eq!(st.stats.gpus, [card]);
+        assert_eq!(st.gpu.of(7).len(), 1);
+        assert_eq!(st.stats.cpu, 0.8);
+        st.record_stats(Stats::default(), false, true);
+        assert!(st.stats.gpus.is_empty() && st.gpu.of(7).is_empty());
+    }
+    #[test]
     fn movement_and_saving_follow_windows_unless_told_otherwise() {
         let mut st = with(vec![]);
         for windows in [true, false] {
@@ -1631,6 +1719,51 @@ pub mod tests {
         st.icons.borrow_mut().insert("own.png".into(), Some(black.clone()));
         assert!(Rc::ptr_eq(&st.app_icon(id, &dark).unwrap(), &black));
     }
+    #[test]
+    fn tray_icons_follow_the_pane_and_keep_badges_and_transparency() {
+        let mut st = with(vec![]);
+        let (light, dark) = (Palette::glass(false, 0.6), Palette::glass(true, 0.6));
+        let (black, white, clear, badge) = ([0, 0, 0, 255], [255; 4], [0; 4], [29, 42, 184, 255]);
+        let icon = |pixels: &[[u8; 4]]| {
+            let mut t = os::tray::Icon::default();
+            t.image = Some(Arc::new(Pixels { w: pixels.len() as u32, h: 1, bgra: pixels.concat() }));
+            t
+        };
+        let on_light = [black, black, black, badge, clear, clear, [0, 0, 0, 100]];
+        let on_dark = [white, white, white, badge, clear, clear, [100; 4]];
+        st.set_tray(vec![icon(&on_light), icon(&on_dark), icon(&[badge, [222, 90, 66, 255]])]);
+        for i in 0..2 {
+            let a = st.tray_picture(i, &light).unwrap();
+            let b = st.tray_picture(i, &dark).unwrap();
+            assert_eq!(a.bgra, on_light.concat());
+            assert_eq!(b.bgra, on_dark.concat());
+            assert!(Rc::ptr_eq(&a, &st.tray_picture(i, &light).unwrap()));
+            assert!(Rc::ptr_eq(&b, &st.tray_picture(i, &dark).unwrap()));
+        }
+        let colour = st.tray_picture(2, &dark).unwrap();
+        assert!(Rc::ptr_eq(&colour, &st.tray_picture(2, &light).unwrap()));
+        assert!(st.wanted.borrow().is_empty());
+    }
+
+    #[test]
+    fn tray_reuses_unchanged_pictures_and_drops_stale_slots() {
+        let mut st = with(vec![]);
+        let mut t = os::tray::Icon::default();
+        t.image = Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![255; 4] }));
+        st.set_tray(vec![t.clone(), t.clone()]);
+        let old = st.tray_picture(0, &st.pal).unwrap();
+        let removed = Rc::downgrade(&st.tray_picture(1, &st.pal).unwrap());
+        t.tip = "Updated".into();
+        st.set_tray(vec![t.clone()]);
+        assert!(Rc::ptr_eq(&old, &st.tray_picture(0, &st.pal).unwrap()));
+        assert!(removed.upgrade().is_none());
+        t.image = Some(Arc::new(Pixels { w: 1, h: 1, bgra: vec![0; 4] }));
+        st.set_tray(vec![t]);
+        assert_eq!(st.tray_picture(0, &st.pal).unwrap().bgra, [0; 4]);
+        st.set_tray(vec![]);
+        assert!(st.tray_picture(0, &st.pal).is_none());
+    }
+
     #[test]
     fn a_program_is_not_taken_for_an_app_without_one() {
         let app = |id: &str, target: &str| os::apps::App { id: id.into(), target: target.into(), ..Default::default() };

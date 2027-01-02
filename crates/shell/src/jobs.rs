@@ -43,6 +43,8 @@ pub static DOCUMENTS: Turn = Turn(AtomicU64::new(0));
 
 /// Everything that arrives from other threads. A number in front is the turn it belongs to.
 pub enum Msg {
+    ShortcutSetup(Result<bool, String>),
+    ShortcutFailed(String),
     /// What is pinned in the Start menu of Windows, if it tells.
     StartPins(Option<Vec<smooth_core::tasks::Shortcut>>),
     Key(os::keys::Key),
@@ -70,7 +72,12 @@ pub enum Msg {
     Tray(os::tray::Event),
     Numbers(os::badges::Numbers),
     Windows(os::wins::Change),
-    Stats(os::stats::Stats, Option<Vec<os::stats::Process>>),
+    Stats {
+        sample: os::stats::Stats,
+        top: Option<Vec<os::stats::Process>>,
+        disks: bool,
+        gpu: bool,
+    },
     Copied(Copied),
     /// Pictures dropped on the bar that were no files, and the text that came with them.
     Brought(Vec<Copied>, Option<String>),
@@ -334,7 +341,7 @@ pub fn stats(link: &Link) -> Sender<Option<os::stats::Ask>> {
                     None
                 }
             };
-            link.send(Msg::Stats(now, list));
+            link.send(Msg::Stats { sample: now, top: list, disks: ask.disks, gpu: ask.gpu });
         }
     });
     tx

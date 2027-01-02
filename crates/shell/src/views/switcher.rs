@@ -1,7 +1,10 @@
-//! Alt+Tab: a carousel of live pictures of every window, the selected one in front.
+//! Alt+Tab: a carousel of live pictures or a grid of all windows.
+mod grid;
+
 use crate::state::*;
 use crate::ui::*;
 use smooth_core::color::Color;
+use smooth_core::config::SwitcherLayout;
 use smooth_core::i18n::tr;
 use smooth_core::{rect, Rect};
 
@@ -31,7 +34,23 @@ fn panel_size(n: usize, filter: bool, ctx: Ctx) -> (f32, f32) {
 }
 
 pub fn size(st: &State, ctx: Ctx) -> (f32, f32) {
-    panel_size(st.switch.len(), !st.draft(Field::Filter).is_empty(), ctx)
+    match st.cfg.switcher.layout {
+        SwitcherLayout::Carousel => panel_size(st.switch.len(), !st.draft(Field::Filter).is_empty(), ctx),
+        SwitcherLayout::Grid => grid::size(st, ctx),
+    }
+}
+
+pub fn vertical_step(st: &State, ctx: Ctx, down: bool) -> isize {
+    match st.cfg.switcher.layout {
+        SwitcherLayout::Carousel => {
+            if down {
+                1
+            } else {
+                -1
+            }
+        }
+        SwitcherLayout::Grid => grid::step(st.switch.len(), st.selected, ctx, down),
+    }
 }
 
 /// Keep a gap between adjacent DWM pictures even midway through a turn.
@@ -54,11 +73,14 @@ pub fn draw(ui: &mut Ui) {
     let (st, c) = (ui.st, ui.c);
     let area = ui.p.area();
     st.switch_pill.set(None);
+    if st.cfg.switcher.layout == SwitcherLayout::Grid {
+        return grid::draw(ui);
+    }
     let filter = !st.draft(Field::Filter).is_empty();
     let mut top = CLOSE_H;
     if filter {
         let mut f = rect(area.x, area.y + 2.0, area.w, 34.0).center((area.w - 2.0 * PAD).min(420.0), 34.0);
-        ui.p.fill(f, 17.0, c.solid.alpha(0.92));
+        ui.highlight(f, 17.0, c.solid.alpha(0.92));
         f = f.inset(12.0, 0.0);
         ui.p.icon(g::SEARCH, f.cut_left(18.0), 13.0, c.dim);
         f.cut_left(6.0);
@@ -72,7 +94,6 @@ pub fn draw(ui: &mut Ui) {
     }
     let (bw, bh) = cards(ui.ctx);
     let center = (area.cx(), area.y + top + bh / 2.0);
-    let mut close = None;
     let mut cards = st.window_wheel.visible(n);
     cards.sort_unstable_by_key(|c| c.0);
     for (i, off) in cards {
@@ -100,7 +121,7 @@ pub fn draw(ui: &mut Ui) {
         if win.minimized {
             // Show the app icon on a themed glass card. DWM's last picture of a
             // minimized window is requested too and covers this when available.
-            ui.p.fill(r, 9.0, c.solid.alpha(if c.dark { 0.62 } else { 0.78 }));
+            ui.highlight(r, 9.0, c.solid.alpha(if c.dark { 0.62 } else { 0.78 }));
             let side = (r.h * 0.30).min(r.w * 0.30).max(24.0);
             ui.picture(&IconRef::App(id.clone()), r.center(side, side));
         }
@@ -108,24 +129,21 @@ pub fn draw(ui: &mut Ui) {
         let s = ui.spot(r, &win.title, 12.0, Act::Window(hwnd));
         s.role = Role::Radio(i == st.selected);
         s.glow = None;
-        if st.pointed == Some(hwnd) && r.w >= 32.0 {
-            // Live thumbnails sit above the UI. Keep the button just outside the picture.
-            close = Some((rect(r.right() - 30.0, r.y - CLOSE_H, 30.0, CLOSE_H), format!("{} {}", tr("Close"), win.title), hwnd));
-        }
+        // Keep the close button above DWM's picture. Shrink with the card at the ends of a turn.
+        let width = r.w.min(30.0);
+        let b = rect(r.right() - width, r.y - CLOSE_H, width, CLOSE_H);
+        let k = width / 30.0;
+        let dot = b.center(26.0 * k, 26.0 * k).offset(0.0, -2.0);
+        ui.highlight(dot, 13.0 * k, c.solid.alpha(0.94));
+        ui.p.icon(g::CLOSE, dot, 14.0 * k, c.text);
+        ui.spot(b, &format!("{} {}", tr("Close"), win.title), 14.0 * k, Act::CloseWindow(hwnd));
         let badge = (off.abs().min(1.0) * 30.0).min(r.w * 0.35);
         if badge >= 10.0 && !id.is_empty() {
             let b = rect(r.cx() - badge / 2.0, r.bottom() + 8.0, badge, badge);
-            ui.p.fill(b, badge * 0.5, c.solid.alpha(0.88));
+            ui.highlight(b, badge * 0.5, c.solid.alpha(0.88));
             ui.p.stroke(b, badge * 0.5, 1.0, c.line);
             ui.picture(&IconRef::App(id), b.inset(badge * 0.18, badge * 0.18));
         }
-    }
-
-    if let Some((b, label, hwnd)) = close {
-        let dot = b.center(26.0, 26.0).offset(0.0, -2.0);
-        ui.p.fill(dot, 13.0, c.solid.alpha(0.94));
-        ui.p.icon(g::CLOSE, dot, 14.0, c.text);
-        ui.spot(b, &label, 14.0, Act::CloseWindow(hwnd));
     }
 
     // Pin the caption below the whole strip. It stays legible even when key repeat
@@ -183,11 +201,18 @@ mod tests {
     fn drawn(st: &mut State, windows: &[(isize, &str, bool)]) -> Vec<isize> {
         out(st, windows).thumbs.iter().map(|t| t.0).collect()
     }
-    fn out(st: &mut State, windows: &[(isize, &str, bool)]) -> Out {
+    fn queue() -> windows::System::DispatcherQueueController {
         use windows::Win32::System::WinRT::*;
         // The compositor wants one on its thread.
         let queue = DispatcherQueueOptions { dwSize: size_of::<DispatcherQueueOptions>() as u32, threadType: DQTYPE_THREAD_CURRENT, apartmentType: DQTAT_COM_STA };
-        let _queue = unsafe { CreateDispatcherQueueController(queue) }.unwrap();
+        unsafe { CreateDispatcherQueueController(queue) }.unwrap()
+    }
+    fn out(st: &mut State, windows: &[(isize, &str, bool)]) -> Out {
+        let _queue = queue();
+        let gfx = smooth_compose::Gfx::new().unwrap();
+        out_with(&gfx, st, windows)
+    }
+    fn out_with(gfx: &smooth_compose::Gfx, st: &mut State, windows: &[(isize, &str, bool)]) -> Out {
         for &(hwnd, id, minimized) in windows {
             st.wins.push(smooth_platform::wins::Win { hwnd, title: "Files".into(), aumid: id.into(), exe: String::new(), pid: 1, minimized, monitor: 0 });
             st.owner.insert(hwnd, id.into());
@@ -197,7 +222,6 @@ mod tests {
         let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
         let (w, h) = size(st, ctx);
         let mut out = Out::default();
-        let gfx = smooth_compose::Gfx::new().unwrap();
         gfx.offscreen(w.ceil() as u32, h.ceil() as u32, 1.0, |p| {
             p.inner(rect(0.0, 0.0, w, h), |p| {
                 let mut ui = Ui::new(p, st, ctx);
@@ -217,12 +241,69 @@ mod tests {
         assert_eq!(drawn(&mut state(), &[(1, "", false), (2, "", true)]), [1, 2]);
     }
     #[test]
-    fn the_window_under_the_pointer_can_be_closed() {
-        let mut st = state();
-        st.pointed = Some(1);
-        let is = out(&mut st, &[(1, "", false), (2, "", false)]).spots.into_iter().map(|s| s.act).collect::<Vec<_>>();
-        assert!(matches!(is[..], [Act::Window(1), Act::Window(2), Act::CloseWindow(1)]), "the windows keep their places");
+    fn close_buttons_stay_in_place_with_or_without_hover() {
+        let _queue = queue();
+        let gfx = smooth_compose::Gfx::new().unwrap();
+        for layout in SwitcherLayout::ALL {
+            let buttons = |pointed| {
+                let mut st = state();
+                st.cfg.switcher.layout = *layout;
+                st.pointed = pointed;
+                let result = out_with(&gfx, &mut st, &[(1, "", false), (2, "", true)]);
+                let buttons: Vec<_> = result
+                    .spots
+                    .iter()
+                    .filter_map(|s| match s.act {
+                        Act::CloseWindow(hwnd) => Some((hwnd, s.r)),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(buttons.len(), result.thumbs.len());
+                for ((hwnd, button), (window, picture)) in buttons.iter().zip(&result.thumbs) {
+                    assert_eq!(hwnd, window);
+                    assert!(button.bottom() <= picture.y + 0.01);
+                    let hit = result.spots.iter().rev().find(|s| s.r.contains(button.cx(), button.cy())).unwrap();
+                    assert!(matches!(hit.act, Act::CloseWindow(id) if id == *window));
+                }
+                buttons
+            };
+            let initial = buttons(None);
+            assert_eq!(initial.len(), 2);
+            assert_eq!(initial, buttons(Some(1)));
+            assert_eq!(initial, buttons(Some(2)));
+        }
     }
+    #[test]
+    fn grid_exposes_every_preview_and_keeps_the_filter_out_of_navigation() {
+        let mut st = state();
+        st.cfg.switcher.layout = SwitcherLayout::Grid;
+        st.cfg.switcher.by_click = true;
+        st.selected = 4;
+        st.pointed = Some(3);
+        st.drafts.entry(Field::Filter).or_default().insert("files");
+        let windows: Vec<_> = (1..=9).map(|i| (i, "files", i == 7)).collect();
+        let result = out(&mut st, &windows);
+        assert_eq!(result.thumbs.iter().map(|t| t.0).collect::<Vec<_>>(), (1..=9).collect::<Vec<_>>());
+        let tiles: Vec<_> = result.spots.iter().filter(|s| matches!(s.act, Act::Window(_))).collect();
+        assert_eq!(tiles.len(), 9);
+        assert_eq!(result.ring.unwrap().0, tiles[4].r);
+        assert!(tiles.iter().all(|s| s.glow.is_some()));
+        assert_eq!(result.spots.iter().filter(|s| matches!(s.act, Act::CloseWindow(_))).count(), 9);
+        assert!(st.switch_pill.get().is_none());
+        let ctx = Ctx { apps: 0, monitor: 0, w: 1920.0, h: 1080.0 };
+        assert_eq!(vertical_step(&st, ctx, true), 4);
+        st.cfg.switcher.layout = SwitcherLayout::Carousel;
+        assert_eq!(vertical_step(&st, ctx, true), 1);
+    }
+
+    #[test]
+    fn carousel_limits_live_pictures_and_keeps_their_original_window_ids() {
+        let mut st = state();
+        let windows: Vec<_> = (1..=12).map(|i| (i, "files", false)).collect();
+        assert_eq!(drawn(&mut st, &windows), [1, 2, 3, 11, 12]);
+        assert!(st.switch_pill.get().is_some());
+    }
+
     #[test]
     fn a_chosen_icon_is_shown_here_too() {
         let mut st = state();
