@@ -1721,7 +1721,7 @@ mod tests {
                     draw(ui, Island::Status);
                 });
                 // The clock alone is painted on transparent BGRA. White ink has RGB equal to alpha.
-                let ink = pixels.chunks_exact(4).max_by_key(|p| p[3]).unwrap();
+                let ink = pixels.as_chunks::<4>().0.iter().max_by_key(|p| p[3]).unwrap();
                 assert!(ink[3] > 100, "no visible clock for {edge:?}");
                 let expected = if dark { ink[3] } else { 0 };
                 assert!(ink[..3].iter().all(|v| v.abs_diff(expected) <= 2), "{edge:?}, dark={dark}, pixel={ink:?}");

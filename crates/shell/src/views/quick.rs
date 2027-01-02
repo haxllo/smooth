@@ -111,7 +111,7 @@ fn pinned_and_overflow_icons_can_have_opposite_tones_on_one_screen() {
             }
         });
         let expected = if dark { [255; 4] } else { [0, 0, 0, 255] };
-        assert!(pixels.chunks_exact(4).filter(|p| *p == expected).count() >= 14 * 14, "pinned={pinned}, dark={dark}");
+        assert!(pixels.as_chunks::<4>().0.iter().filter(|p| **p == expected).count() >= 14 * 14, "pinned={pinned}, dark={dark}");
     }
 }
 #[test]
